@@ -19,6 +19,7 @@ const RECONNECT_DELAY_MAX_SECS: u64 = 10;
 const WS_READ_TIMEOUT_SECS: u64 = 90;
 const WS_LOOP_TICK_MS: u64 = 1000;
 const MAX_PENDING_SESSION_EVENTS: usize = 64;
+const MAX_PENDING_MCP_REPLIES: usize = 32;
 
 #[derive(Clone)]
 struct SessionMeta {
@@ -50,6 +51,7 @@ static HOST_SESSIONS: Mutex<HostSessions> = Mutex::new(HostSessions {
     pending: Vec::new(),
 });
 static TICKET_REPLY_COUNTER: AtomicU64 = AtomicU64::new(0);
+static MCP_REPLIES: Mutex<Vec<serde_json::Value>> = Mutex::new(Vec::new());
 static LINKING_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static LINK_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -483,6 +485,40 @@ fn get_timezone() -> String {
     }
 }
 
+fn mcp_response(payload: &str) -> serde_json::Value {
+    let response = crate::mcp_server::handle_mcp_request(payload)
+        .unwrap_or_else(|| r#"{"error":"no response"}"#.to_string());
+    serde_json::from_str(&response).unwrap_or_default()
+}
+
+fn mcp_replies() -> std::sync::MutexGuard<'static, Vec<serde_json::Value>> {
+    MCP_REPLIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn queue_mcp_reply(reply: serde_json::Value) {
+    let mut replies = mcp_replies();
+    if replies.len() >= MAX_PENDING_MCP_REPLIES {
+        replies.remove(0);
+    }
+    replies.push(reply);
+}
+
+fn send_mcp_replies(ws: &mut WssClient) -> Result<(), String> {
+    loop {
+        let reply = {
+            let mut replies = mcp_replies();
+            if replies.is_empty() {
+                return Ok(());
+            }
+            replies.remove(0)
+        };
+        if let Err(e) = send_socketio_event(ws, "mcp:response", &reply) {
+            mcp_replies().insert(0, reply);
+            return Err(e);
+        }
+    }
+}
+
 fn send_socketio_event(ws: &mut WssClient, event: &str, data: &serde_json::Value) -> Result<(), String> {
     let payload = format!("42/device,[{},{}]", serde_json::json!(event), data);
     ws.send_text(&payload).map_err(|e| format!("WS send failed: {}", e))
@@ -545,12 +581,19 @@ fn handle_incoming_message(text: &str) -> Result<Option<(String, serde_json::Val
                             let payload = &data["payload"];
                             let payload_str = payload.to_string();
                             config::write_log(&format!("[dashboard] MCP request (id={})", request_id));
-                            let mcp_resp = crate::mcp_server::handle_mcp_request(&payload_str)
-                                .unwrap_or_else(|| r#"{"error":"no response"}"#.to_string());
-                            let resp_val: serde_json::Value = serde_json::from_str(&mcp_resp).unwrap_or_default();
+                            if crate::exec_ops::is_exec_request(payload) || crate::mcp_server::is_run_command_request(payload) {
+                                std::thread::spawn(move || {
+                                    let response = mcp_response(&payload_str);
+                                    queue_mcp_reply(serde_json::json!({
+                                        "request_id": request_id,
+                                        "response": response
+                                    }));
+                                });
+                                return Ok(None);
+                            }
                             return Ok(Some(("mcp:response".to_string(), serde_json::json!({
                                 "request_id": request_id,
-                                "response": resp_val
+                                "response": mcp_response(&payload_str)
                             }))));
                         }
                     }
@@ -664,6 +707,7 @@ fn dashboard_ws_loop(dashboard_user_id: &str, link_attempts: &mut LinkAttempts) 
         }
 
         report_session_events(&mut ws, &device_id, &mut was_in_session)?;
+        send_mcp_replies(&mut ws)?;
 
         if last_heartbeat.elapsed() >= Duration::from_secs(HEARTBEAT_INTERVAL_SECS) {
             let wol_now = is_wol_enabled();
@@ -683,6 +727,7 @@ fn dashboard_ws_loop(dashboard_user_id: &str, link_attempts: &mut LinkAttempts) 
             prev_cpu_times = cur_cpu_times;
             let heartbeat = serde_json::json!({
                 "device_id": device_id,
+                "version": crate::VERSION,
                 "timezone": timezone,
                 "in_session": was_in_session,
                 "wol_enabled": wol_now,

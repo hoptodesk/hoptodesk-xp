@@ -122,7 +122,24 @@ pub fn api_get_cached(force_refresh: bool) -> Result<String, String> {
 
 const HEALTHCHECK: &str = r#"{"protocol":"one-to-self","data":"healthcheck"}"#;
 const HEALTHCHECK_TIMEOUT: u64 = 90;
+const SHORT_HEALTHCHECK_TIMEOUT: u64 = 25;
 const SERVER_TIMEOUT: u64 = 30;
+static QUIET_CUTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SHORT_HEALTHCHECK: AtomicBool = AtomicBool::new(false);
+
+fn note_link_cut(quiet_secs: u64, healthcheck_in_flight: bool) {
+    if !healthcheck_in_flight && (30..=HEALTHCHECK_TIMEOUT).contains(&quiet_secs) {
+        if QUIET_CUTS.fetch_add(1, Ordering::SeqCst) + 1 >= 2 && !SHORT_HEALTHCHECK.swap(true, Ordering::SeqCst) {
+            crate::config::write_log("[signal] Link cut twice after a quiet spell, healthcheck after 25 s from now on");
+        }
+    } else {
+        QUIET_CUTS.store(0, Ordering::SeqCst);
+    }
+}
+
+fn healthcheck_after() -> u64 {
+    if SHORT_HEALTHCHECK.load(Ordering::SeqCst) { SHORT_HEALTHCHECK_TIMEOUT } else { HEALTHCHECK_TIMEOUT }
+}
 const RENDEZVOUS_TIMEOUT: u64 = 12;
 const CONNECT_TIMEOUT_MS: u64 = 18_000;
 
@@ -353,7 +370,7 @@ fn run_signal_once(
                         return Err("service installed, handing the connection to it".into());
                     }
                 } else {
-
+                    note_link_cut(last_data_received.elapsed().as_secs(), healthcheck_sent.is_some());
                     return Err(format!("WebSocket recv error: {}", e));
                 }
             }
@@ -367,7 +384,7 @@ fn run_signal_once(
             }
         }
 
-        if now.duration_since(last_data_received).as_secs() > HEALTHCHECK_TIMEOUT
+        if now.duration_since(last_data_received).as_secs() > healthcheck_after()
             && healthcheck_sent.is_none()
         {
             crate::config::write_log(&format!("[signal] Sending healthcheck"));

@@ -348,14 +348,7 @@ pub fn get_public_ip() -> Option<SocketAddr> {
     let servers = get_turn_servers_from_api();
     crate::config::write_log(&format!("[turn] get_public_ip: {} TURN server(s), api took {}ms", servers.len(), t0.elapsed().as_millis()));
     for server in &servers {
-        let sock = match resolve_addr(&server.addr) {
-            Ok(s) => s,
-            Err(e) => {
-                crate::config::write_log(&format!("[turn] Resolve {} failed: {}", mask_ip(&server.addr), e));
-                continue;
-            }
-        };
-        if let Ok(mut stream) = crate::tls_client::connect_tcp_timeout(&sock.ip().to_string(), sock.port(), Duration::from_secs(3)) {
+        if let Ok(mut stream) = relay_connect(&server.addr, Duration::from_secs(3)) {
             stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
             stream.set_nodelay(true).ok();
 
@@ -377,7 +370,11 @@ pub fn get_public_ip() -> Option<SocketAddr> {
 }
 
 pub fn get_turn_servers_from_api() -> Vec<TurnServer> {
-    let body = match crate::signal::api_get() {
+    turn_servers_from_api(false)
+}
+
+fn turn_servers_from_api(force_refresh: bool) -> Vec<TurnServer> {
+    let body = match crate::signal::api_get_cached(force_refresh) {
         Ok(b) => b,
         Err(_) => return Vec::new(),
     };
@@ -516,7 +513,7 @@ pub struct RelayAllocation {
 }
 
 impl RelayAllocation {
-    fn start(ctrl: TcpStream, lifetime: u32, username: &str, password: &str, realm: &str, nonce: &str) -> Self {
+    fn start(ctrl: TcpStream, peer: SocketAddr, lifetime: u32, username: &str, password: &str, realm: &str, nonce: &str) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         match ctrl.try_clone() {
             Ok(refresh_conn) => {
@@ -524,7 +521,7 @@ impl RelayAllocation {
                 let (username, password, realm, nonce) =
                     (username.to_string(), password.to_string(), realm.to_string(), nonce.to_string());
                 thread::spawn(move || {
-                    keep_allocation(refresh_conn, stop2, lifetime, username, password, realm, nonce)
+                    keep_allocation(refresh_conn, stop2, peer, lifetime, username, password, realm, nonce)
                 });
             }
             Err(e) => crate::config::write_log(&format!("[turn] Relay allocation will not be refreshed: {}", e)),
@@ -541,15 +538,19 @@ impl Drop for RelayAllocation {
     }
 }
 
+const RELAY_KEEPALIVE: Duration = Duration::from_secs(25);
+
 fn keep_allocation(
     mut ctrl: TcpStream,
     stop: Arc<AtomicBool>,
+    peer: SocketAddr,
     lifetime: u32,
     username: String, password: String, realm: String, mut nonce: String,
 ) {
-    let interval = Duration::from_secs(u64::from((lifetime / 2).max(30)));
-    let retry = Duration::from_secs(30);
+    let interval = RELAY_KEEPALIVE.min(Duration::from_secs(u64::from((lifetime / 2).max(1))));
+    let retry = RELAY_KEEPALIVE;
     let mut due = Instant::now() + interval;
+    let mut failing = false;
     while !stop.load(Ordering::Relaxed) {
         thread::sleep(Duration::from_secs(1));
         if Instant::now() < due {
@@ -560,20 +561,30 @@ fn keep_allocation(
             nonce = fresh;
             result = turn_refresh(&mut ctrl, lifetime, &username, &password, &realm, &nonce);
         }
+        if result.is_ok() {
+            if let Err(e) = turn_create_permission(&mut ctrl, peer, &username, &password, &realm, &nonce) {
+                crate::config::write_log(&format!("[turn] Relay permission refresh failed: {}", e));
+            }
+        }
         if stop.load(Ordering::Relaxed) {
             break;
         }
         due = Instant::now() + match result {
             Ok(()) => {
-                crate::config::write_log(&format!("[turn] Relay allocation refreshed for {} s", lifetime));
+                if failing {
+                    crate::config::write_log(&format!("[turn] Relay allocation refreshed for {} s", lifetime));
+                    failing = false;
+                }
                 interval
             }
             Err(RefreshError::StaleNonce(_)) => {
                 crate::config::write_log("[turn] Relay refresh failed: stale nonce");
+                failing = true;
                 retry
             }
             Err(RefreshError::Failed(e)) => {
                 crate::config::write_log(&format!("[turn] Relay refresh failed: {}", e));
+                failing = true;
                 retry
             }
         };
@@ -625,12 +636,22 @@ fn wait_connection_attempt(stream: &mut TcpStream, timeout: Duration) -> Result<
     }
 }
 
+fn relay_connect(addr: &str, timeout: Duration) -> Result<TcpStream, String> {
+    if crate::tls_client::get_proxy_settings().is_some() {
+        let (host, port) = addr.rsplit_once(':').ok_or_else(|| format!("bad relay address {}", mask_ip(&addr)))?;
+        let port: u16 = port.parse().map_err(|_| format!("bad relay port in {}", mask_ip(&addr)))?;
+        return crate::tls_client::connect_tcp_timeout(host, port, timeout);
+    }
+    let sock = resolve_addr(addr).map_err(|e| format!("resolve: {}", e))?;
+    crate::tls_client::connect_tcp_timeout(&sock.ip().to_string(), sock.port(), timeout)
+}
+
 fn turn_connection_bind(
-    turn_addr: &SocketAddr,
+    turn_addr: &str,
     conn_id: u32,
     username: &str, password: &str, realm: &str, nonce: &str,
 ) -> Result<TcpStream, String> {
-    let mut data_conn = crate::tls_client::connect_tcp_timeout(&turn_addr.ip().to_string(), turn_addr.port(), Duration::from_secs(5))
+    let mut data_conn = relay_connect(turn_addr, Duration::from_secs(5))
         .map_err(|e| format!("data connect: {}", e))?;
     data_conn.set_nodelay(true).ok();
 
@@ -660,9 +681,12 @@ fn try_turn_server(
 ) -> Result<FramedStream, String> {
     crate::config::write_log(&format!("[turn] Trying TURN server: {}", mask_ip(&server.addr)));
 
-    let turn_sock = resolve_addr(&server.addr)
-        .map_err(|e| format!("resolve: {}", e))?;
-    let mut ctrl = crate::tls_client::connect_tcp_timeout(&turn_sock.ip().to_string(), turn_sock.port(), Duration::from_secs(5))
+    let relay_target = if crate::tls_client::get_proxy_settings().is_some() {
+        server.addr.clone()
+    } else {
+        resolve_addr(&server.addr).map_err(|e| format!("resolve: {}", e))?.to_string()
+    };
+    let mut ctrl = relay_connect(&relay_target, Duration::from_secs(5))
         .map_err(|e| format!("connect: {}", e))?;
     ctrl.set_nodelay(true).ok();
     ctrl.set_read_timeout(Some(Duration::from_secs(10))).ok();
@@ -700,7 +724,7 @@ fn try_turn_server(
     crate::config::write_log(&format!("[turn] ConnectionAttempt, id={}", conn_id));
 
     let data_conn = turn_connection_bind(
-        &turn_sock, conn_id,
+        &relay_target, conn_id,
         &server.username, &server.password, &realm, &nonce,
     )?;
     crate::config::write_log(&format!("[turn] ConnectionBind OK"));
@@ -712,7 +736,7 @@ fn try_turn_server(
     ws.send_text(&ready_msg.to_string()).ok();
     crate::config::write_log(&format!("[turn] Sent RelayReady"));
 
-    let allocation = RelayAllocation::start(ctrl, lifetime, &server.username, &server.password, &realm, &nonce);
+    let allocation = RelayAllocation::start(ctrl, peer_addr, lifetime, &server.username, &server.password, &realm, &nonce);
     Ok(FramedStream::from_tcp(data_conn).with_relay(allocation))
 }
 
@@ -734,6 +758,17 @@ pub fn connect_via_turn(
 
     let mut last_err = String::new();
     for server in &servers {
+        match try_turn_server(server, peer_sock, peer_id, my_id, ws_host, ws_port) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => {
+                crate::config::write_log(&format!("[turn] Server {} failed: {}", mask_ip(&server.addr), e));
+                last_err = e;
+            }
+        }
+    }
+
+    let tried: Vec<String> = servers.iter().map(|s| s.addr.clone()).collect();
+    for server in turn_servers_from_api(true).iter().filter(|s| !tried.contains(&s.addr)) {
         match try_turn_server(server, peer_sock, peer_id, my_id, ws_host, ws_port) {
             Ok(stream) => return Ok(stream),
             Err(e) => {

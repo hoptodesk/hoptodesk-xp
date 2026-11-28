@@ -46,7 +46,11 @@ struct RecvFileEntry {
 lazy_static::lazy_static! {
     static ref CLIP_FILES: Mutex<Vec<ClipFileEntry>> = Mutex::new(Vec::new());
     static ref LAST_FILE_PATHS: Mutex<Vec<String>> = Mutex::new(Vec::new());
-    static ref RECV_STATE: Mutex<Option<RecvState>> = Mutex::new(None);
+}
+
+thread_local! {
+    static RECV_STATE: std::cell::RefCell<Option<RecvState>> = std::cell::RefCell::new(None);
+    static AWAITING_FILE_LIST: std::cell::Cell<bool> = std::cell::Cell::new(false);
 }
 
 static SERVED_REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -470,6 +474,7 @@ fn handle_incoming_format_list(
         .map(|f| f.id)
         .unwrap_or(FILEDESCRIPTOR_FORMAT_ID);
 
+    AWAITING_FILE_LIST.with(|a| a.set(true));
     vec![
         make_format_list_response(0x1),
         make_format_data_request(fd_id),
@@ -479,6 +484,10 @@ fn handle_incoming_format_list(
 fn handle_format_data_response(
     resp: &message_proto::CliprdrServerFormatDataResponse,
 ) -> Vec<message_proto::Message> {
+    if !AWAITING_FILE_LIST.with(|a| a.replace(false)) {
+        crate::config::write_log("[clipboard] Ignored a file list that was not asked for");
+        return vec![];
+    }
     if resp.msg_flags != 0x1 || resp.format_data.is_empty() {
         return vec![];
     }
@@ -521,12 +530,12 @@ fn handle_format_data_response(
 
     if let Some(idx) = first_file_index {
         let msg = make_file_contents_request(idx as i32, FILECONTENTS_SIZE, 0, 8);
-        *RECV_STATE.lock().unwrap() = Some(state);
+        RECV_STATE.with(|cell| *cell.borrow_mut() = Some(state));
         vec![msg]
     } else {
 
         finalize_received_files(&state);
-        *RECV_STATE.lock().unwrap() = None;
+        RECV_STATE.with(|cell| *cell.borrow_mut() = None);
         vec![]
     }
 }
@@ -534,7 +543,13 @@ fn handle_format_data_response(
 fn handle_file_contents_response(
     resp: &message_proto::CliprdrFileContentsResponse,
 ) -> Vec<message_proto::Message> {
-    let mut state_lock = RECV_STATE.lock().unwrap();
+    RECV_STATE.with(|cell| receive_file_contents(&mut cell.borrow_mut(), resp))
+}
+
+fn receive_file_contents(
+    state_lock: &mut Option<RecvState>,
+    resp: &message_proto::CliprdrFileContentsResponse,
+) -> Vec<message_proto::Message> {
     let state = match state_lock.as_mut() {
         Some(s) => s,
         None => return vec![],
@@ -684,7 +699,8 @@ fn finalize_received_files(state: &RecvState) {
 pub fn reset() {
     *CLIP_FILES.lock().unwrap() = Vec::new();
     *LAST_FILE_PATHS.lock().unwrap() = Vec::new();
-    *RECV_STATE.lock().unwrap() = None;
+    RECV_STATE.with(|cell| *cell.borrow_mut() = None);
+    AWAITING_FILE_LIST.with(|a| a.set(false));
 }
 
 fn make_format_list_response(flags: i32) -> message_proto::Message {

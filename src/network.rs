@@ -171,6 +171,15 @@ impl FramedStream {
         }
     }
 
+    pub fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.read(buf)
+    }
+
+    pub fn write_raw(&mut self, data: &[u8]) -> io::Result<()> {
+        self.stream.write_all(data)?;
+        self.stream.flush()
+    }
+
     pub fn tcp_stream(&self) -> &TcpStream {
         &self.stream
     }

@@ -312,6 +312,8 @@ pub fn run_session_public(
     let mut login_attempt = 0;
     let mut approval_cm_session: Option<String> = None;
     let mut last_login_keepalive = Instant::now();
+    let mut keepalives_sent: u32 = 0;
+    let mut keepalive_replies: u32 = 0;
     loop {
         if Instant::now() >= login_deadline {
             crate::config::write_log(&format!("[server] Login timeout (120s)"));
@@ -324,6 +326,7 @@ pub fn run_session_public(
             td.from_client = false;
             let mut keepalive = message_proto::Message::new();
             keepalive.set_test_delay(td);
+            keepalives_sent += 1;
             if stream.send_msg(&keepalive.write_to_bytes().map_err(io_err)?).is_err() {
                 crate::config::write_log("[server] Viewer left during login");
                 return Ok(());
@@ -350,6 +353,7 @@ pub fn run_session_public(
 
         match &msg.union {
             Some(message_proto::message::Union::TestDelay(_)) => {
+                keepalive_replies += 1;
                 continue;
             }
             Some(message_proto::message::Union::Misc(_)) => {
@@ -458,6 +462,7 @@ pub fn run_session_public(
                     td.from_client = false;
                     let mut keepalive = message_proto::Message::new();
                     keepalive.set_test_delay(td);
+                    keepalives_sent += 1;
                     if stream.send_msg(&keepalive.write_to_bytes().map_err(io_err)?).is_err() {
                         crate::config::write_log("[server] Viewer left while CM open");
                         cm::cleanup_cm_files(&session_id);
@@ -478,7 +483,7 @@ pub fn run_session_public(
                 if let Ok(data) = recv {
                     if let Ok(msg) = message_proto::Message::parse_from_bytes(&data) {
                         match &msg.union {
-                            Some(message_proto::message::Union::TestDelay(_)) => {}
+                            Some(message_proto::message::Union::TestDelay(_)) => keepalive_replies += 1,
                             Some(message_proto::message::Union::LoginRequest(new_lr)) => {
 
                                 if new_lr.password.len() == 32 {
@@ -614,7 +619,7 @@ pub fn run_session_public(
                         stream.send_msg(&msg_err.write_to_bytes().map_err(io_err)?)?;
                     }
                 }
-                Some(message_proto::message::Union::TestDelay(_)) => {}
+                Some(message_proto::message::Union::TestDelay(_)) => keepalive_replies += 1,
                 _ => {}
             }
         }
@@ -717,6 +722,10 @@ pub fn run_session_public(
     features.privacy_mode = true;
     features.terminal = cfg2_perms.get_option("enable-terminal") != "N";
     peer_info.features = protobuf::MessageField::some(features);
+
+    if is_port_forward {
+        wait_keepalive_replies(stream, keepalives_sent, keepalive_replies);
+    }
 
     let mut resp = message_proto::LoginResponse::new();
     resp.union = Some(message_proto::login_response::Union::PeerInfo(peer_info));
@@ -1908,6 +1917,24 @@ fn generate_random_string(len: usize) -> String {
     crate::config::generate_random_string(len)
 }
 
+fn wait_keepalive_replies(stream: &mut FramedStream, sent: u32, mut replies: u32) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    stream.set_read_timeout(Some(Duration::from_millis(250))).ok();
+    while replies < sent && Instant::now() < deadline {
+        match stream.recv_msg() {
+            Ok(data) => {
+                if let Ok(msg) = message_proto::Message::parse_from_bytes(&data) {
+                    if let Some(message_proto::message::Union::TestDelay(_)) = msg.union {
+                        replies += 1;
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => break,
+        }
+    }
+}
+
 fn run_port_forward_loop(
     stream: &mut FramedStream,
     target_host: &str,
@@ -1932,8 +1959,10 @@ fn run_port_forward_loop(
     stream.set_read_timeout(Some(Duration::from_millis(20))).ok();
 
     let mut buf = [0u8; 65536];
+    let mut from_viewer = vec![0u8; 65536];
     let mut idle_count = 0u32;
     let mut last_cm_check = Instant::now();
+    let mut last_switch_check = Instant::now();
     loop {
         if stop.load(Ordering::Relaxed) { break; }
 
@@ -1944,15 +1973,22 @@ fn run_port_forward_loop(
                 break;
             }
         }
+        if last_switch_check.elapsed() >= Duration::from_secs(2) {
+            last_switch_check = Instant::now();
+            if crate::config::Config2::load().get_option("enable-tunnel") == "N" {
+                crate::config::write_log("[server/pf] TCP Tunneling switched off, ending tunnel");
+                break;
+            }
+        }
 
         let mut had_data = false;
 
-        match stream.recv_msg() {
-            Ok(data) => {
-                if data.is_empty() { break; }
+        match stream.read_raw(&mut from_viewer) {
+            Ok(0) => break,
+            Ok(n) => {
                 had_data = true;
                 use std::io::Write;
-                if target.write_all(&data).is_err() { break; }
+                if target.write_all(&from_viewer[..n]).is_err() { break; }
                 target.flush().ok();
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
@@ -1963,7 +1999,7 @@ fn run_port_forward_loop(
             Ok(0) => break,
             Ok(n) => {
                 had_data = true;
-                if stream.send_msg(&buf[..n]).is_err() { break; }
+                if stream.write_raw(&buf[..n]).is_err() { break; }
             }
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
             Err(_) => break,

@@ -837,7 +837,7 @@ fn run_client_inner(
             }
 
             stream.set_read_timeout(Some(Duration::from_secs(60))).ok();
-            let accept_deadline = Instant::now() + Duration::from_secs(60);
+            let accept_deadline = Instant::now() + Duration::from_secs(600);
             let mut accepted = false;
             loop {
                 if Instant::now() >= accept_deadline {

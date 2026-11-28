@@ -150,7 +150,7 @@ pub fn zstd_wrap_raw(data: &[u8]) -> Vec<u8> {
 
 pub fn zstd_decompress(data: &[u8]) -> Vec<u8> {
     use std::io::Read;
-    match ruzstd::StreamingDecoder::new(data) {
+    match ruzstd::decoding::StreamingDecoder::new(data) {
         Ok(decoder) => {
             let mut out = Vec::new();
             if decoder.take(MAX_DECOMPRESSED_SIZE + 1).read_to_end(&mut out).is_ok()

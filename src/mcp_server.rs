@@ -177,6 +177,17 @@ fn tools_list() -> Value {
             }
         },
         {
+            "name": "exec_operation",
+            "description": "Run a dashboard device operation: list_processes, kill_process, installed_software, list_services, restart_service, get_event_logs or run_script",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "description": "Operation name" }
+                },
+                "required": ["operation"]
+            }
+        },
+        {
             "name": "type_text",
             "description": "Type text using simulated keyboard input",
             "inputSchema": {
@@ -196,10 +207,11 @@ fn call_tool(name: &str, args: &Value) -> Value {
         "screenshot" => tool_screenshot(),
         "get_clipboard" => tool_get_clipboard(),
         "set_clipboard" => tool_set_clipboard(args),
-        "list_files" => tool_list_files(args),
-        "read_file" => tool_read_file(args),
+        "list_files" | "list_local_files" => tool_list_files(args),
+        "read_file" | "read_local_file" => tool_read_file(args),
         "run_command" => tool_run_command(args),
         "type_text" => tool_type_text(args),
+        "exec_operation" => crate::exec_ops::tool_exec_operation(args),
         _ => tool_error(&format!("Unknown tool: {}", name)),
     }
 }
@@ -470,30 +482,99 @@ fn tool_read_file(args: &Value) -> Value {
     }
 }
 
+const RUN_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const RUN_COMMAND_OUTPUT_CAP: usize = 256 * 1024;
+
+pub fn is_run_command_request(payload: &Value) -> bool {
+    payload["method"].as_str() == Some("tools/call") && payload["params"]["name"].as_str() == Some("run_command")
+}
+
+fn read_capped(mut pipe: impl std::io::Read + Send + 'static) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut cut = false;
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = pipe.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            let room = RUN_COMMAND_OUTPUT_CAP.saturating_sub(kept.len());
+            kept.extend_from_slice(&chunk[..n.min(room)]);
+            cut |= n > room;
+        }
+        let _ = tx.send((kept, cut));
+    });
+    rx
+}
+
+static RUNNING_COMMANDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_RUNNING_COMMANDS: usize = 4;
+
+struct RunningCommand;
+
+impl Drop for RunningCommand {
+    fn drop(&mut self) {
+        RUNNING_COMMANDS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn tool_run_command(args: &Value) -> Value {
     let command = args["command"].as_str().unwrap_or("");
     if command.is_empty() {
         return tool_error("Command is required");
     }
+    if RUNNING_COMMANDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= MAX_RUNNING_COMMANDS {
+        RUNNING_COMMANDS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        return tool_error("Too many commands are running on this device. Try again when one has finished.");
+    }
+    let _running = RunningCommand;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x08000000;
-    match std::process::Command::new("cmd")
+    let mut child = match std::process::Command::new("cmd")
         .args(["/C", command])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
     {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let result = json!({
-                "exit_code": output.status.code().unwrap_or(-1),
-                "stdout": stdout,
-                "stderr": stderr
-            });
-            tool_result(&result.to_string())
+        Ok(child) => child,
+        Err(e) => return tool_error(&format!("Failed to run command: {}", e)),
+    };
+    let stdout = child.stdout.take().map(read_capped);
+    let stderr = child.stderr.take().map(read_capped);
+    let deadline = std::time::Instant::now() + RUN_COMMAND_TIMEOUT;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/F", "/T", "/PID", &child.id().to_string()])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                let _ = child.kill();
+                timed_out = true;
+                break child.wait().ok();
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => break None,
         }
-        Err(e) => tool_error(&format!("Failed to run command: {}", e)),
-    }
+    };
+    let collect = |rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>| {
+        rx.and_then(|rx| rx.recv_timeout(std::time::Duration::from_secs(2)).ok()).unwrap_or_default()
+    };
+    let (out, out_cut) = collect(stdout);
+    let (err, err_cut) = collect(stderr);
+    let result = json!({
+        "exit_code": status.and_then(|s| s.code()).unwrap_or(-1),
+        "stdout": String::from_utf8_lossy(&out),
+        "stderr": String::from_utf8_lossy(&err),
+        "timed_out": timed_out,
+        "output_truncated": out_cut || err_cut
+    });
+    tool_result(&result.to_string())
 }
 
 fn tool_type_text(args: &Value) -> Value {

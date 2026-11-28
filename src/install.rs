@@ -299,6 +299,13 @@ fn register_service(install_path: &Path) -> Result<(), String> {
             "LocalSystem",
         ],
     )?;
+    if let Err(e) = run_cmd(
+        "sc-failure",
+        "sc",
+        &["failure", SERVICE_NAME, "reset=", "86400", "actions=", "restart/5000/restart/5000/restart/60000"],
+    ) {
+        crate::config::write_log(&format!("[install] Service restart rule not set: {}", e));
+    }
     Ok(())
 }
 

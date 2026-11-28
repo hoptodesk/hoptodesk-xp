@@ -12,6 +12,7 @@ mod cm;
 mod config;
 mod crypto;
 mod dashboard;
+mod exec_ops;
 mod file_transfer;
 mod input;
 mod install;
