@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "您無法連線到自己的電腦"),
         ("Verification timed out. Please try again.", "驗證逾時，請再試一次。"),
         ("Failed to generate 2FA secret. Please try again.", "產生雙重驗證金鑰失敗，請再試一次。"),
+        ("xp_service_unsupported_tip", "此版本無法在此 Windows 版本上以服務方式執行，因此遠端工作階段會顯示黑色畫面，且無法使用滑鼠或鍵盤。請安裝適用於 Windows 7 及更新版本的標準 HopToDesk 應用程式。\n\n要開啟下載頁面嗎？"),
     ].iter().cloned().collect();
 }

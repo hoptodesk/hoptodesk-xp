@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "لا يمكنك الاتصال بجهاز الكمبيوتر الخاص بك"),
         ("Verification timed out. Please try again.", "انتهت مهلة التحقق. يرجى المحاولة مرة أخرى."),
         ("Failed to generate 2FA secret. Please try again.", "فشل إنشاء مفتاح المصادقة الثنائية. يرجى المحاولة مرة أخرى."),
+        ("xp_service_unsupported_tip", "لا يمكن تشغيل هذا الإصدار كخدمة على هذا الإصدار من Windows، لذلك تعرض الجلسات البعيدة شاشة سوداء ولا يمكنها استخدام الماوس أو لوحة المفاتيح. ثبّت تطبيق HopToDesk القياسي لنظام Windows 7 والإصدارات الأحدث.\n\nهل تريد فتح صفحة التنزيل؟"),
     ].iter().cloned().collect();
 }

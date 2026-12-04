@@ -223,6 +223,10 @@ impl MainHandler {
             args, install_path
         ));
         std::thread::spawn(move || {
+            if !crate::install::service_can_reach_desktop() {
+                offer_standard_app();
+                std::process::exit(1);
+            }
             match crate::install::install_me(&args, &install_path) {
                 Ok(()) => {
                     crate::config::write_log("[handler] install completed; exiting UI process");
@@ -249,6 +253,10 @@ impl MainHandler {
         crate::config::write_log("[handler] goto_install invoked");
 
         std::thread::spawn(|| {
+            if !crate::install::service_can_reach_desktop() {
+                offer_standard_app();
+                return;
+            }
             let install_path = crate::install::default_install_path();
             let confirm = format!(
                 "Install HopToDesk to:\n\n{}\n\nThis will also register HopToDesk as a Windows Service so it can accept connections without anyone being logged in.\n\nAdministrator privileges are required.",
@@ -420,6 +428,13 @@ fn open_external_url(url: &str) {
             std::ptr::null(),
             1,
         );
+    }
+}
+
+fn offer_standard_app() {
+    let text = lang::translate("xp_service_unsupported_tip".to_string());
+    if win_confirm_warn(&text, "HopToDesk") {
+        open_external_url(crate::install::STANDARD_APP_DOWNLOAD_URL);
     }
 }
 
@@ -928,6 +943,10 @@ fn run_main_ui() {
     let service_running = install::is_installed();
     if service_running {
         crate::config::write_log("[main] service is installed; UI mirrors its status and connects itself only if it goes away");
+        if !install::service_can_reach_desktop() {
+            crate::config::write_log("[main] installed on Vista or later: remote sessions cannot reach this desktop, offering the standard app");
+            thread::spawn(offer_standard_app);
+        }
     }
     {
         let state_clone = state.clone();
@@ -1164,15 +1183,20 @@ unsafe extern "system" fn main_timer_callback(
         let val = el.get_text();
         if !val.is_empty() {
             let _ = el.set_text("");
-            crate::config::write_log("[install-ui] Install button clicked, opening install window");
-            let exe = std::env::current_exe().unwrap_or_default();
-            let _ = std::process::Command::new(&exe)
-                .arg("--install-ui")
-                .arg(std::process::id().to_string())
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
+            if !crate::install::service_can_reach_desktop() {
+                crate::config::write_log("[install-ui] Install button clicked on Vista or later, offering the standard app");
+                std::thread::spawn(offer_standard_app);
+            } else {
+                crate::config::write_log("[install-ui] Install button clicked, opening install window");
+                let exe = std::env::current_exe().unwrap_or_default();
+                let _ = std::process::Command::new(&exe)
+                    .arg("--install-ui")
+                    .arg(std::process::id().to_string())
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
         }
     }
 

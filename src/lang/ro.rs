@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "Nu vă puteți conecta la propriul computer"),
         ("Verification timed out. Please try again.", "Verificarea a expirat. Încercați din nou."),
         ("Failed to generate 2FA secret. Please try again.", "Nu s-a putut genera cheia 2FA. Încercați din nou."),
+        ("xp_service_unsupported_tip", "Această ediție nu poate rula ca serviciu pe această versiune de Windows, așa că sesiunile la distanță afișează un ecran negru și nu pot folosi mouse-ul sau tastatura. Instalați aplicația HopToDesk standard pentru Windows 7 și versiunile ulterioare.\n\nDeschideți pagina de descărcare?"),
     ].iter().cloned().collect();
 }

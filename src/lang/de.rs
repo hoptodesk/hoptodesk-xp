@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "Sie können keine Verbindung zu Ihrem eigenen Computer herstellen"),
         ("Verification timed out. Please try again.", "Zeitüberschreitung bei der Überprüfung. Bitte versuchen Sie es erneut."),
         ("Failed to generate 2FA secret. Please try again.", "2FA-Schlüssel konnte nicht erstellt werden. Bitte versuchen Sie es erneut."),
+        ("xp_service_unsupported_tip", "Diese Edition kann unter dieser Windows-Version nicht als Dienst laufen, daher zeigen Fernsitzungen einen schwarzen Bildschirm und können Maus und Tastatur nicht verwenden. Installieren Sie die Standard-App von HopToDesk für Windows 7 und neuer.\n\nDownloadseite öffnen?"),
     ].iter().cloned().collect();
 }

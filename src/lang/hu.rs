@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "Nem csatlakozhat a saját számítógépéhez"),
         ("Verification timed out. Please try again.", "Az ellenőrzés időtúllépés miatt megszakadt. Próbálja újra."),
         ("Failed to generate 2FA secret. Please try again.", "Nem sikerült létrehozni a 2FA kulcsot. Próbálja újra."),
+        ("xp_service_unsupported_tip", "Ez a kiadás nem futtatható szolgáltatásként ezen a Windows-verzión, ezért a távoli munkamenetek fekete képernyőt mutatnak, és nem tudják használni az egeret vagy a billentyűzetet. Telepítse a szokásos HopToDesk alkalmazást Windows 7 és újabb rendszerekhez.\n\nMegnyitja a letöltési oldalt?"),
     ].iter().cloned().collect();
 }

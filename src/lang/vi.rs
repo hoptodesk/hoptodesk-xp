@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "Bạn không thể kết nối với máy tính của chính mình"),
         ("Verification timed out. Please try again.", "Đã hết thời gian xác minh. Vui lòng thử lại."),
         ("Failed to generate 2FA secret. Please try again.", "Không thể tạo khóa 2FA. Vui lòng thử lại."),
+        ("xp_service_unsupported_tip", "Phiên bản này không thể chạy dưới dạng dịch vụ trên phiên bản Windows này, vì vậy các phiên từ xa hiển thị màn hình đen và không thể dùng chuột hoặc bàn phím. Hãy cài đặt ứng dụng HopToDesk tiêu chuẩn cho Windows 7 trở lên.\n\nMở trang tải xuống?"),
     ].iter().cloned().collect();
 }

@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "Jūs nevarat izveidot savienojumu ar savu datoru"),
         ("Verification timed out. Please try again.", "Verifikācijas laiks beidzās. Lūdzu, mēģiniet vēlreiz."),
         ("Failed to generate 2FA secret. Please try again.", "Neizdevās izveidot 2FA atslēgu. Lūdzu, mēģiniet vēlreiz."),
+        ("xp_service_unsupported_tip", "Šo izdevumu nevar palaist kā pakalpojumu šajā Windows versijā, tāpēc attālās sesijas rāda melnu ekrānu un nevar izmantot peli vai tastatūru. Instalējiet standarta HopToDesk lietotni operētājsistēmai Windows 7 un jaunākām.\n\nVai atvērt lejupielādes lapu?"),
     ].iter().cloned().collect();
 }

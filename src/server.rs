@@ -1007,6 +1007,8 @@ fn run_video_input_loop(
     crate::config::write_log(&format!("[server] VP8 encoder initialized ({}x{})", screen_width, screen_height));
 
     let mut frame_buf = Vec::new();
+    let mut prev_frame_buf = Vec::new();
+    let mut last_screen_change = Instant::now();
     let mut yuv_buf = Vec::new();
 
     let base_bitrate_kbps = ((screen_width as u32).saturating_mul(screen_height as u32) / 100).max(200);
@@ -1050,7 +1052,7 @@ fn run_video_input_loop(
     let mut clipboard_enabled = cfg2.get_option("enable-clipboard") != "N";
     let mut audio_enabled = true;
 
-    loop {
+    'session: loop {
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -1068,173 +1070,166 @@ fn run_video_input_loop(
             platform::try_change_desktop();
         }
 
-        match stream.recv_msg() {
-            Ok(data) => {
-                if let Ok(msg) = message_proto::Message::parse_from_bytes(&data) {
+        let (incoming, link_error) = stream.recv_waiting(MAX_PEER_MESSAGES_PER_PASS);
+        for msg in merge_mouse_move_runs(parse_peer_messages(incoming)) {
+            if let Some(message_proto::message::Union::Misc(ref misc)) = msg.union {
+                if let Some(message_proto::misc::Union::SwitchSidesRequest(ref req)) = misc.union {
+                    crate::config::write_log(&format!("[server] Switch Sides request received from {}", peer_id));
+                    send_session_close(stream);
 
-                    if let Some(message_proto::message::Union::Misc(ref misc)) = msg.union {
-                        if let Some(message_proto::misc::Union::SwitchSidesRequest(ref req)) = misc.union {
-                            crate::config::write_log(&format!("[server] Switch Sides request received from {}", peer_id));
-                            send_session_close(stream);
+                    if let Ok(uuid_bytes) = std::convert::TryInto::<[u8; 16]>::try_into(req.uuid.to_vec()) {
+                        let uuid_str = format!(
+                            "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                            u32::from_be_bytes([uuid_bytes[0], uuid_bytes[1], uuid_bytes[2], uuid_bytes[3]]),
+                            u16::from_be_bytes([uuid_bytes[4], uuid_bytes[5]]),
+                            u16::from_be_bytes([uuid_bytes[6], uuid_bytes[7]]),
+                            uuid_bytes[8], uuid_bytes[9],
+                            uuid_bytes[10], uuid_bytes[11], uuid_bytes[12], uuid_bytes[13], uuid_bytes[14], uuid_bytes[15]
+                        );
+                        crate::config::write_log(&format!("[server] Spawning reverse connection with UUID {}", uuid_str));
 
-                            if let Ok(uuid_bytes) = std::convert::TryInto::<[u8; 16]>::try_into(req.uuid.to_vec()) {
-                                let uuid_str = format!(
-                                    "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                                    u32::from_be_bytes([uuid_bytes[0], uuid_bytes[1], uuid_bytes[2], uuid_bytes[3]]),
-                                    u16::from_be_bytes([uuid_bytes[4], uuid_bytes[5]]),
-                                    u16::from_be_bytes([uuid_bytes[6], uuid_bytes[7]]),
-                                    uuid_bytes[8], uuid_bytes[9],
-                                    uuid_bytes[10], uuid_bytes[11], uuid_bytes[12], uuid_bytes[13], uuid_bytes[14], uuid_bytes[15]
-                                );
-                                crate::config::write_log(&format!("[server] Spawning reverse connection with UUID {}", uuid_str));
-
-                                let exe = std::env::current_exe().unwrap_or_default();
-                                let _ = std::process::Command::new(&exe)
-                                    .args(["--connect", peer_id, "--switch_uuid", &uuid_str])
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .spawn();
-                            }
-
-                            break;
-                        }
+                        let exe = std::env::current_exe().unwrap_or_default();
+                        let _ = std::process::Command::new(&exe)
+                            .args(["--connect", peer_id, "--switch_uuid", &uuid_str])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .spawn();
                     }
 
-                    if let Some(message_proto::message::Union::Misc(ref misc)) = msg.union {
-                        if let Some(message_proto::misc::Union::LinkDashboardRequest(ref req)) = misc.union {
-                            let code = req.invite_code.trim().to_string();
-                            crate::config::write_log("[server] LinkDashboardRequest received");
-                            let reason = if code.is_empty() {
-                                Some("invalid_invite")
-                            } else if pending_link.is_some() {
-                                Some("busy")
-                            } else {
-                                match crate::dashboard::validate_invite(&code) {
-                                    Ok((_, new_user_id, _, account_name)) => {
-                                        let existing = crate::dashboard::get_dashboard_user_id();
-                                        if !existing.is_empty() && existing == new_user_id {
-                                            Some("already_linked")
-                                        } else {
-                                            let mut asked = false;
-                                            if let Some(cm_sid) = get_cm_session() {
-                                                let sid = &cm_sid; {
-                                                    let _ = std::fs::remove_file(cm::cm_link_response_path(sid));
-                                                    asked = std::fs::write(cm::cm_link_request_path(sid), &account_name).is_ok();
-                                                }
-                                            }
-                                            if asked {
-                                                pending_link = Some((code.clone(), Instant::now()));
-                                                None
-                                            } else {
-                                                Some("link_failed")
-                                            }
+                    break 'session;
+                }
+            }
+
+            if let Some(message_proto::message::Union::Misc(ref misc)) = msg.union {
+                if let Some(message_proto::misc::Union::LinkDashboardRequest(ref req)) = misc.union {
+                    let code = req.invite_code.trim().to_string();
+                    crate::config::write_log("[server] LinkDashboardRequest received");
+                    let reason = if code.is_empty() {
+                        Some("invalid_invite")
+                    } else if pending_link.is_some() {
+                        Some("busy")
+                    } else {
+                        match crate::dashboard::validate_invite(&code) {
+                            Ok((_, new_user_id, _, account_name)) => {
+                                let existing = crate::dashboard::get_dashboard_user_id();
+                                if !existing.is_empty() && existing == new_user_id {
+                                    Some("already_linked")
+                                } else {
+                                    let mut asked = false;
+                                    if let Some(cm_sid) = get_cm_session() {
+                                        let sid = &cm_sid; {
+                                            let _ = std::fs::remove_file(cm::cm_link_response_path(sid));
+                                            asked = std::fs::write(cm::cm_link_request_path(sid), &account_name).is_ok();
                                         }
                                     }
-                                    Err(e) => {
-                                        crate::config::write_log(&format!("[server] LinkDashboard validate_invite failed: {}", e));
-                                        Some("invalid_invite")
+                                    if asked {
+                                        pending_link = Some((code.clone(), Instant::now()));
+                                        None
+                                    } else {
+                                        Some("link_failed")
                                     }
                                 }
-                            };
-                            if let Some(r) = reason {
-                                let _ = stream.send_msg(&link_dashboard_response_msg(false, r).write_to_bytes().unwrap_or_default());
+                            }
+                            Err(e) => {
+                                crate::config::write_log(&format!("[server] LinkDashboard validate_invite failed: {}", e));
+                                Some("invalid_invite")
                             }
                         }
-                    }
-
-                    if let Some(message_proto::message::Union::Misc(ref misc)) = msg.union {
-                        if let Some(message_proto::misc::Union::Option(ref opt)) = misc.union {
-                            match opt.show_remote_cursor.enum_value() {
-                                Ok(message_proto::option_message::BoolOption::Yes) => show_remote_cursor = true,
-                                Ok(message_proto::option_message::BoolOption::No) => show_remote_cursor = false,
-                                _ => {}
-                            }
-                            if apply_video_option(opt, &mut image_quality, &mut quality_ratio, &mut custom_fps) {
-                                let kbps = ((base_bitrate_kbps as f32 * quality_ratio) as u32).max(200);
-                                if !encoder.set_bitrate(kbps) {
-                                    crate::config::write_log(&format!("[server] set_bitrate({}) failed, keeping previous", kbps));
-                                }
-                                frame_interval = Duration::from_millis(1000 / video_target_fps(image_quality, custom_fps));
-                                crate::config::write_log(&format!(
-                                    "[server] Video options applied: quality_ratio={:.2} kbps={} fps={}",
-                                    quality_ratio, kbps, video_target_fps(image_quality, custom_fps)
-                                ));
-                            }
-                            if keyboard_enabled {
-                                if let Some(on) = option_yes(opt.privacy_mode) {
-                                    let reply = set_privacy_mode(on, "");
-                                    let _ = stream.send_msg(&reply.write_to_bytes().unwrap_or_default());
-                                }
-                                if let Some(on) = option_yes(opt.block_input) {
-                                    let ok = input::block_input(on);
-                                    crate::config::write_log(&format!(
-                                        "[server] Block user input {} requested by peer -> {}",
-                                        if on { "on" } else { "off" },
-                                        if ok { "ok" } else { "failed" }
-                                    ));
-                                    let state = match (on, ok) {
-                                        (true, true) => message_proto::back_notification::BlockInputState::BlkOnSucceeded,
-                                        (true, false) => message_proto::back_notification::BlockInputState::BlkOnFailed,
-                                        (false, true) => message_proto::back_notification::BlockInputState::BlkOffSucceeded,
-                                        (false, false) => message_proto::back_notification::BlockInputState::BlkOffFailed,
-                                    };
-                                    let _ = stream.send_msg(&block_input_msg(state).write_to_bytes().unwrap_or_default());
-                                }
-                                if let Some(lock) = option_yes(opt.lock_after_session_end) {
-                                    lock_after_end.set(lock);
-                                }
-                            }
-                            if let Some(view_only) = option_yes(opt.disable_keyboard) {
-                                viewer_view_only = view_only;
-                            }
-                            if let Some(off) = option_yes(opt.disable_clipboard) {
-                                viewer_clipboard_off = off;
-                                if off {
-                                    last_clipboard_text.clear();
-                                }
-                            }
-                            if let Some(on) = option_yes(opt.enable_file_transfer) {
-                                file_copy_paste = on;
-                            }
-                        }
-                        let refresh_requested = match &misc.union {
-                            Some(message_proto::misc::Union::RefreshVideo(r)) => *r,
-                            Some(message_proto::misc::Union::RefreshVideoDisplay(_)) => true,
-                            _ => false,
-                        };
-                        if refresh_requested {
-                            force_keyframe = true;
-                            crate::config::write_log("[server] Refresh requested, forcing keyframe");
-                        }
-                    }
-
-                    if let Some(message_proto::message::Union::Cliprdr(ref cliprdr)) = msg.union {
-                        if clipboard_enabled && !viewer_clipboard_off && file_copy_paste {
-                            let replies = crate::clipboard_file::handle_cliprdr_host(cliprdr);
-                            for reply in replies {
-                                let _ = stream.send_msg(&reply.write_to_bytes().unwrap_or_default());
-                            }
-                        }
-                    } else if let Some(reply) = handle_peer_message(
-                        &msg,
-                        session_id,
-                        screen_width,
-                        screen_height,
-                        keyboard_enabled && !viewer_view_only,
-                        clipboard_enabled && !viewer_clipboard_off,
-                    ) {
-                        let _ = stream.send_msg(&reply.write_to_bytes().unwrap_or_default());
+                    };
+                    if let Some(r) = reason {
+                        let _ = stream.send_msg(&link_dashboard_response_msg(false, r).write_to_bytes().unwrap_or_default());
                     }
                 }
             }
-            Err(ref e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut => {}
-            Err(e) => {
-                crate::config::write_log(&format!("[server] Peer disconnected: {}", e));
-                break;
+
+            if let Some(message_proto::message::Union::Misc(ref misc)) = msg.union {
+                if let Some(message_proto::misc::Union::Option(ref opt)) = misc.union {
+                    match opt.show_remote_cursor.enum_value() {
+                        Ok(message_proto::option_message::BoolOption::Yes) => show_remote_cursor = true,
+                        Ok(message_proto::option_message::BoolOption::No) => show_remote_cursor = false,
+                        _ => {}
+                    }
+                    if apply_video_option(opt, &mut image_quality, &mut quality_ratio, &mut custom_fps) {
+                        let kbps = ((base_bitrate_kbps as f32 * quality_ratio) as u32).max(200);
+                        if !encoder.set_bitrate(kbps) {
+                            crate::config::write_log(&format!("[server] set_bitrate({}) failed, keeping previous", kbps));
+                        }
+                        frame_interval = Duration::from_millis(1000 / video_target_fps(image_quality, custom_fps));
+                        crate::config::write_log(&format!(
+                            "[server] Video options applied: quality_ratio={:.2} kbps={} fps={}",
+                            quality_ratio, kbps, video_target_fps(image_quality, custom_fps)
+                        ));
+                    }
+                    if keyboard_enabled {
+                        if let Some(on) = option_yes(opt.privacy_mode) {
+                            let reply = set_privacy_mode(on, "");
+                            let _ = stream.send_msg(&reply.write_to_bytes().unwrap_or_default());
+                        }
+                        if let Some(on) = option_yes(opt.block_input) {
+                            let ok = input::block_input(on);
+                            crate::config::write_log(&format!(
+                                "[server] Block user input {} requested by peer -> {}",
+                                if on { "on" } else { "off" },
+                                if ok { "ok" } else { "failed" }
+                            ));
+                            let state = match (on, ok) {
+                                (true, true) => message_proto::back_notification::BlockInputState::BlkOnSucceeded,
+                                (true, false) => message_proto::back_notification::BlockInputState::BlkOnFailed,
+                                (false, true) => message_proto::back_notification::BlockInputState::BlkOffSucceeded,
+                                (false, false) => message_proto::back_notification::BlockInputState::BlkOffFailed,
+                            };
+                            let _ = stream.send_msg(&block_input_msg(state).write_to_bytes().unwrap_or_default());
+                        }
+                        if let Some(lock) = option_yes(opt.lock_after_session_end) {
+                            lock_after_end.set(lock);
+                        }
+                    }
+                    if let Some(view_only) = option_yes(opt.disable_keyboard) {
+                        viewer_view_only = view_only;
+                    }
+                    if let Some(off) = option_yes(opt.disable_clipboard) {
+                        viewer_clipboard_off = off;
+                        if off {
+                            last_clipboard_text.clear();
+                        }
+                    }
+                    if let Some(on) = option_yes(opt.enable_file_transfer) {
+                        file_copy_paste = on;
+                    }
+                }
+                let refresh_requested = match &misc.union {
+                    Some(message_proto::misc::Union::RefreshVideo(r)) => *r,
+                    Some(message_proto::misc::Union::RefreshVideoDisplay(_)) => true,
+                    _ => false,
+                };
+                if refresh_requested {
+                    force_keyframe = true;
+                    crate::config::write_log("[server] Refresh requested, forcing keyframe");
+                }
             }
+
+            if let Some(message_proto::message::Union::Cliprdr(ref cliprdr)) = msg.union {
+                if clipboard_enabled && !viewer_clipboard_off && file_copy_paste {
+                    let replies = crate::clipboard_file::handle_cliprdr_host(cliprdr);
+                    for reply in replies {
+                        let _ = stream.send_msg(&reply.write_to_bytes().unwrap_or_default());
+                    }
+                }
+            } else if let Some(reply) = handle_peer_message(
+                &msg,
+                session_id,
+                screen_width,
+                screen_height,
+                keyboard_enabled && !viewer_view_only,
+                clipboard_enabled && !viewer_clipboard_off,
+            ) {
+                let _ = stream.send_msg(&reply.write_to_bytes().unwrap_or_default());
+            }
+        }
+        if let Some(e) = link_error {
+            crate::config::write_log(&format!("[server] Peer disconnected: {}", e));
+            break;
         }
 
         if let Some(cm_sid) = get_cm_session() {
@@ -1426,37 +1421,46 @@ fn run_video_input_loop(
                 continue;
             }
 
-            vpx::bgra_to_i420(&frame_buf, screen_width as usize, screen_height as usize, &mut yuv_buf);
+            let screen_changed = frame_buf != prev_frame_buf;
+            std::mem::swap(&mut frame_buf, &mut prev_frame_buf);
+            if screen_changed {
+                last_screen_change = now;
+            }
+            let screen_settled = !screen_changed && now.duration_since(last_screen_change) >= SCREEN_SETTLE_TIME;
 
-            match encoder.encode(&mut yuv_buf, force_keyframe) {
-                Ok(encoded_frames) => {
-                    force_keyframe = false;
-                    if !encoded_frames.is_empty() {
+            if force_keyframe || !screen_settled {
+                vpx::bgra_to_i420(&prev_frame_buf, screen_width as usize, screen_height as usize, &mut yuv_buf);
 
-                        let mut evfs = message_proto::EncodedVideoFrames::new();
-                        for ef in &encoded_frames {
-                            let mut evf = message_proto::EncodedVideoFrame::new();
-                            evf.data = ef.data.clone().into();
-                            evf.key = ef.key;
-                            evf.pts = ef.pts;
-                            evfs.frames.push(evf);
-                        }
+                match encoder.encode(&mut yuv_buf, force_keyframe) {
+                    Ok(encoded_frames) => {
+                        force_keyframe = false;
+                        if !encoded_frames.is_empty() {
 
-                        let mut vf = message_proto::VideoFrame::new();
-                        vf.union = Some(message_proto::video_frame::Union::Vp8s(evfs));
-                        vf.display = 0;
+                            let mut evfs = message_proto::EncodedVideoFrames::new();
+                            for ef in &encoded_frames {
+                                let mut evf = message_proto::EncodedVideoFrame::new();
+                                evf.data = ef.data.clone().into();
+                                evf.key = ef.key;
+                                evf.pts = ef.pts;
+                                evfs.frames.push(evf);
+                            }
 
-                        let mut msg = message_proto::Message::new();
-                        msg.set_video_frame(vf);
+                            let mut vf = message_proto::VideoFrame::new();
+                            vf.union = Some(message_proto::video_frame::Union::Vp8s(evfs));
+                            vf.display = 0;
 
-                        if let Err(e) = stream.send_msg(&msg.write_to_bytes().map_err(io_err)?) {
-                            crate::config::write_log(&format!("[server] Send VP8 frame error: {}", e));
-                            break;
+                            let mut msg = message_proto::Message::new();
+                            msg.set_video_frame(vf);
+
+                            if let Err(e) = stream.send_msg(&msg.write_to_bytes().map_err(io_err)?) {
+                                crate::config::write_log(&format!("[server] Send VP8 frame error: {}", e));
+                                break;
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    crate::config::write_log(&format!("[server] VP8 encode error: {}", e));
+                    Err(e) => {
+                        crate::config::write_log(&format!("[server] VP8 encode error: {}", e));
+                    }
                 }
             }
 
@@ -1501,6 +1505,30 @@ fn handle_peer_message(msg: &message_proto::Message, session_id: u32, screen_w: 
         _ => {}
     }
     None
+}
+
+const MAX_PEER_MESSAGES_PER_PASS: usize = 256;
+const SCREEN_SETTLE_TIME: Duration = Duration::from_secs(1);
+
+fn parse_peer_messages(raw: Vec<Vec<u8>>) -> Vec<message_proto::Message> {
+    raw.iter()
+        .filter_map(|data| message_proto::Message::parse_from_bytes(data).ok())
+        .collect()
+}
+
+fn is_mouse_move(msg: &message_proto::Message) -> bool {
+    matches!(&msg.union, Some(message_proto::message::Union::MouseEvent(me)) if me.mask & 0x7 == MOUSE_TYPE_MOVE)
+}
+
+fn merge_mouse_move_runs(messages: Vec<message_proto::Message>) -> Vec<message_proto::Message> {
+    let mut kept: Vec<message_proto::Message> = Vec::with_capacity(messages.len());
+    for msg in messages {
+        if is_mouse_move(&msg) && kept.last().map_or(false, is_mouse_move) {
+            kept.pop();
+        }
+        kept.push(msg);
+    }
+    kept
 }
 
 const MOUSE_TYPE_MOVE: i32 = 0;
@@ -2707,4 +2735,76 @@ fn send_pending_blocks(
 
 fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
     io::Error::new(io::ErrorKind::Other, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mouse(mask: i32, x: i32) -> message_proto::Message {
+        let mut me = message_proto::MouseEvent::new();
+        me.mask = mask;
+        me.x = x;
+        let mut msg = message_proto::Message::new();
+        msg.set_mouse_event(me);
+        msg
+    }
+
+    fn key() -> message_proto::Message {
+        let mut msg = message_proto::Message::new();
+        msg.set_key_event(message_proto::KeyEvent::new());
+        msg
+    }
+
+    fn shape(messages: &[message_proto::Message]) -> Vec<(i32, i32)> {
+        messages
+            .iter()
+            .map(|m| match &m.union {
+                Some(message_proto::message::Union::MouseEvent(me)) => (me.mask, me.x),
+                _ => (-1, -1),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_last_move_of_each_run_is_kept_in_order() {
+        let left_down = (1 << 3) | MOUSE_TYPE_DOWN;
+        let left_drag = 1 << 3;
+        let left_up = (1 << 3) | MOUSE_TYPE_UP;
+        let input = vec![
+            mouse(MOUSE_TYPE_MOVE, 1),
+            mouse(MOUSE_TYPE_MOVE, 2),
+            mouse(MOUSE_TYPE_MOVE, 3),
+            mouse(left_down, 3),
+            mouse(left_drag, 4),
+            mouse(left_drag, 5),
+            key(),
+            mouse(left_drag, 6),
+            mouse(left_up, 6),
+            mouse(MOUSE_TYPE_MOVE, 7),
+        ];
+        assert_eq!(
+            shape(&merge_mouse_move_runs(input)),
+            vec![(0, 3), (left_down, 3), (left_drag, 5), (-1, -1), (left_drag, 6), (left_up, 6), (0, 7)]
+        );
+    }
+
+    #[test]
+    fn wheel_and_relative_moves_are_never_merged() {
+        let relative = 5;
+        let input = vec![
+            mouse(MOUSE_TYPE_WHEEL, 1),
+            mouse(MOUSE_TYPE_WHEEL, 1),
+            mouse(relative, 2),
+            mouse(relative, 2),
+        ];
+        assert_eq!(merge_mouse_move_runs(input).len(), 4);
+    }
+
+    #[test]
+    fn unreadable_messages_are_dropped() {
+        let good = mouse(MOUSE_TYPE_MOVE, 9).write_to_bytes().unwrap();
+        let parsed = parse_peer_messages(vec![vec![0xff, 0xff, 0xff], good]);
+        assert_eq!(shape(&parsed), vec![(0, 9)]);
+    }
 }

@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "Et voi muodostaa yhteyttä omaan tietokoneeseesi"),
         ("Verification timed out. Please try again.", "Vahvistus aikakatkaistiin. Yritä uudelleen."),
         ("Failed to generate 2FA secret. Please try again.", "2FA-avaimen luominen epäonnistui. Yritä uudelleen."),
+        ("xp_service_unsupported_tip", "Tätä versiota ei voi ajaa palveluna tässä Windows-versiossa, joten etäistunnot näyttävät mustan näytön eivätkä voi käyttää hiirtä tai näppäimistöä. Asenna tavallinen HopToDesk-sovellus Windows 7:lle ja uudemmille.\n\nAvataanko lataussivu?"),
     ].iter().cloned().collect();
 }

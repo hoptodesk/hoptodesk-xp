@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "Negalite prisijungti prie savo kompiuterio"),
         ("Verification timed out. Please try again.", "Patvirtinimo laikas baigėsi. Bandykite dar kartą."),
         ("Failed to generate 2FA secret. Please try again.", "Nepavyko sukurti 2FA rakto. Bandykite dar kartą."),
+        ("xp_service_unsupported_tip", "Šis leidimas negali veikti kaip paslauga šioje „Windows“ versijoje, todėl nuotolinės sesijos rodo juodą ekraną ir negali naudoti pelės ar klaviatūros. Įdiekite standartinę „HopToDesk“ programą, skirtą „Windows 7“ ir naujesnėms versijoms.\n\nAtidaryti atsisiuntimo puslapį?"),
     ].iter().cloned().collect();
 }

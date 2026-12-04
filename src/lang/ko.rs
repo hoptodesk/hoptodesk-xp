@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "자신의 컴퓨터에는 연결할 수 없습니다"),
         ("Verification timed out. Please try again.", "인증 시간이 초과되었습니다. 다시 시도하세요."),
         ("Failed to generate 2FA secret. Please try again.", "2FA 비밀 키를 생성하지 못했습니다. 다시 시도하세요."),
+        ("xp_service_unsupported_tip", "이 에디션은 이 버전의 Windows에서 서비스로 실행할 수 없으므로 원격 세션에 검은 화면이 표시되고 마우스나 키보드를 사용할 수 없습니다. Windows 7 이상용 표준 HopToDesk 앱을 설치하세요.\n\n다운로드 페이지를 여시겠습니까?"),
     ].iter().cloned().collect();
 }

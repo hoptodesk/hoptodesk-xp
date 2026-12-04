@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "Nemôžete sa pripojiť k vlastnému počítaču"),
         ("Verification timed out. Please try again.", "Overenie vypršalo. Skúste to znova."),
         ("Failed to generate 2FA secret. Please try again.", "Nepodarilo sa vygenerovať kľúč 2FA. Skúste to znova."),
+        ("xp_service_unsupported_tip", "Toto vydanie nemôže v tejto verzii Windows bežať ako služba, preto vzdialené relácie zobrazujú čiernu obrazovku a nemôžu používať myš ani klávesnicu. Nainštalujte štandardnú aplikáciu HopToDesk pre Windows 7 a novšie.\n\nOtvoriť stránku na stiahnutie?"),
     ].iter().cloned().collect();
 }

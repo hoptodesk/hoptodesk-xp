@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "Vi ne povas konektiĝi al via propra komputilo"),
         ("Verification timed out. Please try again.", "La kontrolo eltempiĝis. Bonvolu reprovi."),
         ("Failed to generate 2FA secret. Please try again.", "Malsukcesis krei la 2FA-sekreton. Bonvolu reprovi."),
+        ("xp_service_unsupported_tip", "Ĉi tiu eldono ne povas funkcii kiel servo en ĉi tiu versio de Windows, do foraj seancoj montras nigran ekranon kaj ne povas uzi la muson aŭ klavaron. Instalu la norman HopToDesk-aplikaĵon por Windows 7 kaj pli novaj.\n\nĈu malfermi la elŝutan paĝon?"),
     ].iter().cloned().collect();
 }

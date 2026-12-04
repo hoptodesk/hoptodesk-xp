@@ -1,7 +1,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn encode_frame(data: &[u8], buf: &mut Vec<u8>) {
     let n = data.len();
@@ -38,7 +38,7 @@ pub fn read_frame(stream: &mut TcpStream, max_len: usize) -> io::Result<Vec<u8>>
     header[0] = first[0];
 
     if head_len > 1 {
-        stream.read_exact(&mut header[1..head_len])?;
+        read_rest_of_frame(stream, &mut header[1..head_len])?;
     }
 
     let mut n = header[0] as usize;
@@ -58,8 +58,49 @@ pub fn read_frame(stream: &mut TcpStream, max_len: usize) -> io::Result<Vec<u8>>
     }
 
     let mut buf = vec![0u8; n];
-    stream.read_exact(&mut buf)?;
+    read_rest_of_frame(stream, &mut buf)?;
     Ok(buf)
+}
+
+const FRAME_STALL_LIMIT: Duration = Duration::from_secs(5);
+const FRAME_BYTES_PER_EXTRA_SECOND: usize = 16 * 1024;
+
+pub fn is_wait_expired(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut
+}
+
+fn read_rest_of_frame(stream: &mut TcpStream, buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    let mut last_progress = Instant::now();
+    let deadline = last_progress
+        + FRAME_STALL_LIMIT
+        + Duration::from_secs((buf.len() / FRAME_BYTES_PER_EXTRA_SECOND) as u64);
+    while filled < buf.len() {
+        match stream.read(&mut buf[filled..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed inside a frame",
+                ))
+            }
+            Ok(n) => {
+                filled += n;
+                last_progress = Instant::now();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if is_wait_expired(&e) => {
+                if last_progress.elapsed() >= FRAME_STALL_LIMIT || Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "frame stalled part way",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 struct Encrypt {
@@ -171,6 +212,38 @@ impl FramedStream {
         }
     }
 
+    pub fn recv_waiting(&mut self, max_messages: usize) -> (Vec<Vec<u8>>, Option<io::Error>) {
+        let mut messages = Vec::new();
+        loop {
+            match self.recv_msg() {
+                Ok(m) => messages.push(m),
+                Err(e) if is_wait_expired(&e) => break,
+                Err(e) => return (messages, Some(e)),
+            }
+            if messages.len() >= max_messages || self.bytes_waiting() == 0 {
+                break;
+            }
+        }
+        (messages, None)
+    }
+
+    pub fn bytes_waiting(&self) -> usize {
+        use std::os::windows::io::AsRawSocket;
+        let mut n: u32 = 0;
+        let rc = unsafe {
+            winapi::um::winsock2::ioctlsocket(
+                self.stream.as_raw_socket() as _,
+                winapi::um::winsock2::FIONREAD,
+                &mut n,
+            )
+        };
+        if rc == 0 {
+            n as usize
+        } else {
+            0
+        }
+    }
+
     pub fn read_raw(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.stream.read(buf)
     }
@@ -214,4 +287,131 @@ pub fn get_local_ip() -> String {
         }
     }
     "0.0.0.0".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn linked_pair() -> (TcpStream, FramedStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (reader, _) = listener.accept().unwrap();
+        writer.set_nodelay(true).unwrap();
+        let reader = FramedStream::from_tcp(reader);
+        reader.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+        (writer, reader)
+    }
+
+    fn framed(data: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        encode_frame(data, &mut buf);
+        buf
+    }
+
+    fn next_message(reader: &mut FramedStream) -> io::Result<Vec<u8>> {
+        loop {
+            match reader.recv_msg() {
+                Err(e) if is_wait_expired(&e) => continue,
+                other => return other,
+            }
+        }
+    }
+
+    #[test]
+    fn frame_split_across_a_pause_arrives_whole() {
+        let (mut writer, mut reader) = linked_pair();
+        let first = framed(&[7u8; 300]);
+        let second = framed(b"next");
+        let sender = thread::spawn(move || {
+            writer.write_all(&first[..10]).unwrap();
+            thread::sleep(Duration::from_millis(200));
+            writer.write_all(&first[10..]).unwrap();
+            writer.write_all(&second).unwrap();
+            writer
+        });
+        assert_eq!(next_message(&mut reader).unwrap(), vec![7u8; 300]);
+        assert_eq!(next_message(&mut reader).unwrap(), b"next".to_vec());
+        drop(sender.join().unwrap());
+    }
+
+    #[test]
+    fn recv_waiting_takes_every_queued_message_in_one_call() {
+        let (mut writer, mut reader) = linked_pair();
+        let mut queued = Vec::new();
+        for i in 0..50u8 {
+            queued.extend(framed(&[i; 20]));
+        }
+        writer.write_all(&queued).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let (messages, error) = reader.recv_waiting(256);
+        assert!(error.is_none());
+        assert_eq!(messages.len(), 50);
+        assert_eq!(messages[49], vec![49u8; 20]);
+        let (messages, error) = reader.recv_waiting(256);
+        assert!(messages.is_empty());
+        assert!(error.is_none());
+    }
+
+    #[test]
+    fn recv_waiting_stops_at_the_cap() {
+        let (mut writer, mut reader) = linked_pair();
+        let mut queued = Vec::new();
+        for i in 0..10u8 {
+            queued.extend(framed(&[i]));
+        }
+        writer.write_all(&queued).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(reader.recv_waiting(4).0.len(), 4);
+        assert_eq!(reader.recv_waiting(4).0.len(), 4);
+        assert_eq!(reader.recv_waiting(4).0.len(), 2);
+    }
+
+    #[test]
+    fn recv_waiting_reports_a_closed_link() {
+        let (mut writer, mut reader) = linked_pair();
+        writer.write_all(&framed(b"last")).unwrap();
+        drop(writer);
+        thread::sleep(Duration::from_millis(100));
+        let (messages, error) = reader.recv_waiting(256);
+        assert_eq!(messages, vec![b"last".to_vec()]);
+        assert!(error.is_none());
+        let (messages, error) = reader.recv_waiting(256);
+        assert!(messages.is_empty());
+        assert_eq!(error.unwrap().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn frame_fed_one_byte_at_a_time_hits_the_total_deadline() {
+        let (mut writer, mut reader) = linked_pair();
+        let frame = framed(&[3u8; 100]);
+        let feeder = thread::spawn(move || {
+            for byte in frame.iter().take(30) {
+                if writer.write_all(std::slice::from_ref(byte)).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(400));
+            }
+            writer
+        });
+        let started = Instant::now();
+        let e = next_message(&mut reader).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(started.elapsed() < FRAME_STALL_LIMIT + Duration::from_secs(2));
+        drop(feeder.join().unwrap());
+    }
+
+    #[test]
+    fn frame_cut_off_part_way_is_an_error_not_a_wait() {
+        let (mut writer, mut reader) = linked_pair();
+        let frame = framed(&[1u8; 100]);
+        writer.write_all(&frame[..20]).unwrap();
+        let started = Instant::now();
+        let e = next_message(&mut reader).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(started.elapsed() >= FRAME_STALL_LIMIT);
+        drop(writer);
+    }
 }

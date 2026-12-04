@@ -925,5 +925,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("You cannot connect to your own computer", "نمی‌توانید به رایانه خودتان متصل شوید"),
         ("Verification timed out. Please try again.", "زمان تأیید به پایان رسید. لطفاً دوباره تلاش کنید."),
         ("Failed to generate 2FA secret. Please try again.", "ایجاد کلید احراز هویت دو مرحله‌ای ناموفق بود. لطفاً دوباره تلاش کنید."),
+        ("xp_service_unsupported_tip", "این نسخه نمی‌تواند در این نسخه از Windows به‌عنوان سرویس اجرا شود، بنابراین جلسه‌های راه دور صفحه سیاه نشان می‌دهند و نمی‌توانند از ماوس یا صفحه‌کلید استفاده کنند. برنامه استاندارد HopToDesk را برای Windows 7 و نسخه‌های جدیدتر نصب کنید.\n\nصفحه دانلود باز شود؟"),
     ].iter().cloned().collect();
 }

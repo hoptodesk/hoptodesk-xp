@@ -39,6 +39,25 @@ pub fn install_exe_path() -> PathBuf {
     default_install_path().join(EXE_NAME)
 }
 
+pub const STANDARD_APP_DOWNLOAD_URL: &str = "https://www.hoptodesk.com/download";
+
+pub fn service_can_reach_desktop() -> bool {
+    windows_major_version() < 6
+}
+
+fn windows_major_version() -> DWORD {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVersionExW(info: *mut winapi::um::winnt::OSVERSIONINFOW) -> i32;
+    }
+    let mut info: winapi::um::winnt::OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    info.dwOSVersionInfoSize = std::mem::size_of::<winapi::um::winnt::OSVERSIONINFOW>() as DWORD;
+    if unsafe { GetVersionExW(&mut info) } == 0 {
+        return 5;
+    }
+    info.dwMajorVersion
+}
+
 pub fn is_installed() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
     static LAST: AtomicU8 = AtomicU8::new(2);
@@ -444,6 +463,14 @@ fn copy_config_files(src_config: &Path, dst_config: &Path) -> usize {
 
 pub fn install_me(args: &str, custom_path: &str) -> Result<(), String> {
     crate::config::write_log(&format!("[install] install_me args='{}' path='{}'", args, custom_path));
+
+    if !service_can_reach_desktop() {
+        crate::config::write_log("[install] refused: Windows Vista or later keeps services off the desktop");
+        return Err(format!(
+            "This edition can only be installed on Windows XP and Windows Server 2003. Use the standard HopToDesk app on this version of Windows: {}",
+            STANDARD_APP_DOWNLOAD_URL
+        ));
+    }
 
     let install_path = if custom_path.trim().is_empty() {
         default_install_path()
