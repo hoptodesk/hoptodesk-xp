@@ -35,6 +35,8 @@ pub struct Vp8Encoder {
     pub height: u32,
 }
 
+unsafe impl Send for Vp8Encoder {}
+
 impl Vp8Encoder {
     pub fn new(width: u32, height: u32) -> Result<Self, String> {
         unsafe {

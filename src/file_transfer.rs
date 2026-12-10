@@ -168,7 +168,7 @@ pub fn zstd_decompress(data: &[u8]) -> Vec<u8> {
 pub fn write_file_block(path: &str, data: &[u8], offset: u64) -> io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
 
-    if data.is_empty() {
+    if data.is_empty() && offset > 0 {
         return Ok(());
     }
 

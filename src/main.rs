@@ -10,6 +10,8 @@ mod clipboard;
 mod clipboard_file;
 mod cm;
 mod config;
+#[cfg(all(target_arch = "x86", not(target_feature = "sse2")))]
+mod crt_no_sse;
 mod crypto;
 mod dashboard;
 mod exec_ops;
@@ -31,6 +33,7 @@ mod terminal_service;
 mod tray;
 mod turn;
 mod ui_handler;
+mod video_worker;
 mod vpx;
 mod websocket;
 mod tls_client;
@@ -622,7 +625,9 @@ fn main() {
                 let peer_cfg = config::PeerConfig::load(&target_id);
                 let saved_password = peer_cfg.get_option("password");
                 let handed_password = std::env::var(remote::ENV_PEER_PASSWORD).unwrap_or_default();
-                std::env::remove_var(remote::ENV_PEER_PASSWORD);
+                if std::env::var_os(remote::ENV_PEER_PASSWORD).is_some() {
+                    std::env::remove_var(remote::ENV_PEER_PASSWORD);
+                }
                 crate::config::write_log(&format!("[connect] Starting connection to {} (file_transfer={}, has_saved_pw={}, handed_pw={}, switch={})",
                     target_id, is_ft, !saved_password.is_empty(), !handed_password.is_empty(), switch_uuid.is_some()));
                 let password = if handed_password.is_empty() {
@@ -1043,11 +1048,10 @@ fn run_main_ui() {
         LAST_DASHBOARD_ID = Some(config::Config2::load().get_option("dashboard_user_id"));
     }
 
-    let is_installed_now = crate::install::is_installed();
-    let install_style = if is_installed_now {
-        "display:none; margin-left:16px;"
-    } else {
+    let install_style = if crate::install::install_offered() {
         "display:inline-block; margin-left:16px;"
+    } else {
+        "display:none; margin-left:16px;"
     };
 
     let html = html_template
@@ -1058,6 +1062,10 @@ fn run_main_ui() {
         .replace("Loading...", &id_formatted)
         .replace("------", &my_password)
         .replace(">Version<", &format!(">Version {}<", VERSION))
+        .replace(
+            "<span id=\"footer-version\">HopToDesk</span>",
+            &format!("<span id=\"footer-version\">{} {}</span>", crate::install::APP_NAME, VERSION),
+        )
         .replace(">English<", &format!(">{}<", current_lang_name))
         .replace("id=\"langs-data\" style=\"visibility:hidden;height:0;overflow:hidden;\"></div>",
                  &format!("id=\"langs-data\" style=\"visibility:hidden;height:0;overflow:hidden;\">{}</div>", langs_json))
@@ -1170,11 +1178,11 @@ unsafe extern "system" fn main_timer_callback(
     }
 
     {
-        let installed = crate::install::is_installed();
+        let offered = crate::install::install_offered();
         if let Ok(Some(mut btn)) = root.find_first("#install-btn") {
             let _ = btn.set_style_attribute(
                 "display",
-                if installed { "none" } else { "inline-block" },
+                if offered { "inline-block" } else { "none" },
             );
         }
     }
@@ -1603,6 +1611,18 @@ unsafe extern "system" fn main_timer_callback(
         }
     }
 
+    if let (Ok(Some(body)), Ok(Some(flag))) = (root.find_first("body"), root.find_first("#search-flag")) {
+        let _ = body.eval_script("try { $(#search-flag).text = 'q' + ($(#search-id).value || ''); } catch(e) {}");
+        let typed = flag.get_text();
+        let query = typed.strip_prefix('q').unwrap_or("").trim().replace(' ', "").to_lowercase();
+        if let Ok(mut s) = state.lock() {
+            if s.search_query != query {
+                s.search_query = query;
+                s.sessions_dirty = true;
+            }
+        }
+    }
+
     {
         let mut should_update = false;
         let mut items_html = String::new();
@@ -1637,13 +1657,34 @@ unsafe extern "system" fn main_timer_callback(
                     s.local_config.recent_peers.clone()
                 };
 
-                if peers.is_empty() {
+                let query = s.search_query.clone();
+                let peers: Vec<config::RecentPeer> = if query.is_empty() {
+                    peers
+                } else {
+                    peers
+                        .into_iter()
+                        .filter(|p| {
+                            let alias = config::PeerConfig::load(&p.id).alias.to_lowercase().replace(' ', "");
+                            p.id.contains(&query)
+                                || alias.contains(&query)
+                                || p.hostname.to_lowercase().contains(&query)
+                                || p.username.to_lowercase().contains(&query)
+                        })
+                        .collect()
+                };
+
+                if peers.is_empty() && !query.is_empty() {
+                    items_html.clear();
+                } else if peers.is_empty() {
                     let msg = if tab == "fav" {
                         lang::translate("empty_favorite_tip".to_string())
                     } else {
                         lang::translate("empty_recent_tip".to_string())
                     };
-                    items_html = format!("<div class=\"empty-state\">{}</div>", msg);
+                    items_html = format!(
+                        "<div class=\"empty-wrap\"><div class=\"empty-state\">{}</div><div class=\"empty-featured\"></div></div>",
+                        msg
+                    );
                 } else {
                     for p in &peers {
                         let display_id = crate::format_id(&p.id);

@@ -83,6 +83,66 @@ pub fn is_installed() -> bool {
     result
 }
 
+fn same_path(a: &Path, b: &Path) -> bool {
+    let key = |p: &Path| {
+        p.canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .trim_start_matches("\\\\?\\")
+            .to_lowercase()
+    };
+    key(a) == key(b)
+}
+
+fn link_time(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut head = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut head)
+        .ok()?;
+    let pe = u32::from_le_bytes(head.get(0x3c..0x40)?.try_into().ok()?) as usize;
+    if head.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {
+        return None;
+    }
+    Some(u32::from_le_bytes(head.get(pe + 8..pe + 12)?.try_into().ok()?))
+}
+
+fn is_newer_build(running: Option<u32>, installed: Option<u32>) -> bool {
+    matches!((running, installed), (Some(r), Some(i)) if r > i)
+}
+
+fn update_offered() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering};
+    static LAST: AtomicU8 = AtomicU8::new(2);
+    thread_local! {
+        static CACHE: std::cell::Cell<Option<(std::time::Instant, bool)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    if let Some((t, v)) = CACHE.with(|c| c.get()) {
+        if t.elapsed().as_millis() < 2000 {
+            return v;
+        }
+    }
+    let installed = install_exe_path();
+    let result = match std::env::current_exe() {
+        Ok(running) if installed.exists() && !same_path(&running, &installed) => {
+            is_newer_build(link_time(&running), link_time(&installed))
+        }
+        _ => false,
+    };
+    CACHE.with(|c| c.set(Some((std::time::Instant::now(), result))));
+    if LAST.swap(result as u8, Ordering::Relaxed) != result as u8 {
+        crate::config::write_log(&format!("[install] newer than the installed copy: {}", result));
+    }
+    result
+}
+
+pub fn install_offered() -> bool {
+    !is_installed() || update_offered()
+}
+
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn private_temp_path(prefix: &str, ext: &str) -> std::path::PathBuf {
@@ -362,6 +422,197 @@ fn start_service() -> Result<(), String> {
     run_cmd("sc-start", "sc", &["start", SERVICE_NAME])
 }
 
+fn service_state() -> Option<DWORD> {
+    use winapi::um::winsvc::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS,
+    };
+    unsafe {
+        let manager = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if manager.is_null() {
+            return None;
+        }
+        let name = to_wide(SERVICE_NAME);
+        let service = OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS);
+        let mut state = None;
+        if !service.is_null() {
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            if QueryServiceStatus(service, &mut status) != FALSE {
+                state = Some(status.dwCurrentState);
+            }
+            CloseServiceHandle(service);
+        }
+        CloseServiceHandle(manager);
+        state
+    }
+}
+
+fn service_exists() -> bool {
+    service_state().is_some()
+}
+
+fn wait_for_service_state(state: DWORD, seconds: u32) -> bool {
+    for _ in 0..seconds * 2 {
+        if service_state() == Some(state) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    crate::config::write_log(&format!(
+        "[install] service state {:?}, not {} after {} s",
+        service_state(),
+        state,
+        seconds
+    ));
+    false
+}
+
+fn stop_service_and_wait() {
+    let _ = silent_cmd("sc").args(["stop", SERVICE_NAME]).output();
+    wait_for_service_state(SERVICE_STOPPED, 60);
+}
+
+fn start_service_and_wait() -> Result<(), String> {
+    start_service()?;
+    if wait_for_service_state(SERVICE_RUNNING, 60) {
+        Ok(())
+    } else {
+        Err("the HopToDesk service did not start".to_string())
+    }
+}
+
+fn stop_other_app_processes() {
+    use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
+    use winapi::um::processthreadsapi::{GetCurrentProcessId, OpenProcess, TerminateProcess};
+    use winapi::um::synchapi::WaitForSingleObject;
+    use winapi::um::tlhelp32::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use winapi::um::winnt::{PROCESS_TERMINATE, SYNCHRONIZE};
+
+    let own = unsafe { GetCurrentProcessId() };
+    let mut processes: Vec<(DWORD, DWORD, String)> = Vec::new();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            crate::config::write_log("[install] could not list processes");
+            return;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as DWORD;
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        while more != FALSE {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            processes.push((
+                entry.th32ProcessID,
+                entry.th32ParentProcessID,
+                String::from_utf16_lossy(&entry.szExeFile[..len]),
+            ));
+            more = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+    }
+    let parent = processes
+        .iter()
+        .find(|(pid, _, _)| *pid == own)
+        .map(|(_, parent, _)| *parent)
+        .unwrap_or(0);
+    for (pid, _, name) in &processes {
+        if !name.eq_ignore_ascii_case(EXE_NAME) || *pid == own || *pid == parent {
+            continue;
+        }
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, *pid);
+            if handle.is_null() {
+                crate::config::write_log(&format!(
+                    "[install] could not open process {} (error {})",
+                    pid,
+                    winapi::um::errhandlingapi::GetLastError()
+                ));
+                continue;
+            }
+            if TerminateProcess(handle, 1) != FALSE {
+                WaitForSingleObject(handle, 5000);
+                crate::config::write_log(&format!("[install] stopped process {}", pid));
+            }
+            CloseHandle(handle);
+        }
+    }
+}
+
+fn remove_set_aside_copies(install_path: &Path) {
+    let prefix = format!("{}.", EXE_NAME.to_lowercase());
+    if let Ok(entries) = std::fs::read_dir(install_path) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            if name.starts_with(&prefix) && name.ends_with(".old") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn restart_updated_service() -> Result<(), String> {
+    start_service_and_wait()?;
+    stop_service_and_wait();
+    start_service_and_wait()
+}
+
+fn update_installed_copy(current_exe: &Path, install_path: &Path) -> Result<(), String> {
+    let dest_exe = install_path.join(EXE_NAME);
+    let pid = std::process::id();
+    let old_exe = install_path.join(format!("{}.{}.old", EXE_NAME, pid));
+    let failed_exe = install_path.join(format!("{}.{}.failed.old", EXE_NAME, pid));
+    crate::config::write_log(&format!(
+        "[install] updating {} in place, settings kept",
+        dest_exe.display()
+    ));
+    remove_set_aside_copies(install_path);
+
+    std::fs::rename(&dest_exe, &old_exe)
+        .map_err(|e| format!("move the installed copy aside: {}", e))?;
+    if let Err(e) = std::fs::copy(current_exe, &dest_exe) {
+        let _ = std::fs::remove_file(&dest_exe);
+        if let Err(back) = std::fs::rename(&old_exe, &dest_exe) {
+            crate::config::write_log(&format!("[install] could not put the installed copy back: {}", back));
+        }
+        return Err(format!("copy exe: {}", e));
+    }
+
+    stop_service_and_wait();
+    stop_other_app_processes();
+    if let Err(e) = restart_updated_service() {
+        crate::config::write_log(&format!("[install] update failed, restoring the installed copy: {}", e));
+        stop_service_and_wait();
+        stop_other_app_processes();
+        let _ = std::fs::rename(&dest_exe, &failed_exe);
+        if let Err(back) = std::fs::rename(&old_exe, &dest_exe) {
+            crate::config::write_log(&format!("[install] could not put the installed copy back: {}", back));
+        }
+        if let Err(start) = start_service_and_wait() {
+            crate::config::write_log(&format!("[install] restored service did not start: {}", start));
+        }
+        spawn_tray_for_current_user(install_path);
+        return Err(e);
+    }
+
+    let runtime = crate::cm::cm_temp_dir();
+    crate::config::write_log(&format!("[install] runtime dir: {}", runtime.display()));
+    crate::cm::cleanup_runtime_dir();
+    spawn_tray_for_current_user(install_path);
+
+    for _ in 0..20 {
+        remove_set_aside_copies(install_path);
+        if !old_exe.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    crate::config::write_log("[install] update complete");
+    Ok(())
+}
+
 const RUN_KEY: &str = "HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
 fn register_run_key(install_path: &Path) {
@@ -485,6 +736,12 @@ pub fn install_me(args: &str, custom_path: &str) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("current_exe: {}", e))?;
     let dest_exe = install_path.join(EXE_NAME);
+    if dest_exe.exists() && !same_path(&current_exe, &dest_exe) && service_exists() {
+        return update_installed_copy(&current_exe, &install_path).map_err(|e| {
+            crate::config::write_log(&format!("[install] update failed: {}", e));
+            e
+        });
+    }
     if current_exe.canonicalize().ok() == dest_exe.canonicalize().ok()
         && dest_exe.exists()
     {
@@ -917,5 +1174,88 @@ pub fn run_as_service() {
                 err
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("hoptodesk-install-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_exe(dir: &Path, name: &str, stamp: u32) -> PathBuf {
+        let mut bytes = vec![0u8; 0x200];
+        bytes[0..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        bytes[0x80..0x84].copy_from_slice(b"PE\0\0");
+        bytes[0x88..0x8c].copy_from_slice(&stamp.to_le_bytes());
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn link_time_reads_the_build_stamp() {
+        let dir = test_dir("stamp");
+        assert_eq!(link_time(&fake_exe(&dir, "a.exe", 0x6b16ee88)), Some(0x6b16ee88));
+        assert!(link_time(&std::env::current_exe().unwrap()).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_time_is_none_without_a_pe_header() {
+        let dir = test_dir("nope");
+        let text = dir.join("notes.exe");
+        std::fs::write(&text, b"not a program").unwrap();
+        assert_eq!(link_time(&text), None);
+        assert_eq!(link_time(&dir.join("missing.exe")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_newer_build_is_offered() {
+        assert!(is_newer_build(Some(0x6b16ee88), Some(0x6b169832)));
+        assert!(!is_newer_build(Some(0x6b169832), Some(0x6b169832)));
+        assert!(!is_newer_build(Some(0x6b169832), Some(0x6b16ee88)));
+        assert!(!is_newer_build(None, Some(1)));
+        assert!(!is_newer_build(Some(1), None));
+    }
+
+    #[test]
+    fn same_path_ignores_case() {
+        let dir = test_dir("case");
+        let exe = fake_exe(&dir, "HopToDesk.exe", 1);
+        let upper = PathBuf::from(exe.to_string_lossy().to_uppercase());
+        assert!(same_path(&exe, &upper));
+        assert!(!same_path(&exe, &dir.join("Other.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_set_aside_copies_are_removed() {
+        let dir = test_dir("aside");
+        for name in [
+            "HopToDesk.exe",
+            "HopToDesk.exe.123.old",
+            "HopToDesk.exe.9.failed.old",
+            "notes.old",
+            "HopToDesk.exe.cfg",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        remove_set_aside_copies(&dir);
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["HopToDesk.exe", "HopToDesk.exe.cfg", "notes.old"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

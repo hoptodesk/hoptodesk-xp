@@ -265,6 +265,45 @@ pub fn run_invite_process(target_id: &str) {
     }
 }
 
+fn run_peer_session(
+    target: &str,
+    my_id: &str,
+    password: &str,
+    is_file_transfer: bool,
+    cs: Arc<Mutex<client::ClientState>>,
+    stop: Arc<AtomicBool>,
+) {
+    if let Ok(mut s) = cs.lock() {
+        s.status = "connecting".into();
+    }
+
+    if is_direct_ip(target) {
+        crate::config::write_log(&format!("[connect] Direct IP connection to {}", crate::config::mask_ip(&target)));
+        if is_file_transfer {
+            client::connect_to_peer_ft(target, my_id, target, password, None, cs, stop);
+        } else {
+            client::connect_to_peer(target, my_id, target, password, None, cs, stop);
+        }
+        return;
+    }
+
+    match open_peer_stream(target, my_id) {
+        Ok((stream, signal_pk)) => {
+            if is_file_transfer {
+                client::run_client_on_stream_ft(stream, my_id, target, password, signal_pk, cs, stop);
+            } else {
+                client::run_client_on_stream(stream, my_id, target, password, signal_pk, cs, stop);
+            }
+        }
+        Err(e) => {
+            if let Ok(mut s) = cs.lock() {
+                s.status = "error".into();
+                s.error = e;
+            }
+        }
+    }
+}
+
 pub fn run_connect_process_ex(target_id: &str, peer_password: &str, is_file_transfer: bool, switch_uuid: Option<&str>) {
     if let Some(uuid) = switch_uuid {
         unsafe { SWITCH_UUID = Some(uuid.to_string()); }
@@ -299,41 +338,7 @@ pub fn run_connect_process(target_id: &str, peer_password: &str, is_file_transfe
     let pw2 = password.clone();
     let ft = is_file_transfer;
 
-    thread::spawn(move || {
-        if let Ok(mut s) = cs.lock() {
-            s.status = "connecting".into();
-        }
-
-        if is_direct_ip(&target) {
-            crate::config::write_log(&format!("[connect] Direct IP connection to {}", crate::config::mask_ip(&target)));
-            if ft {
-                client::connect_to_peer_ft(&target, &my_id2, &target, &pw2, None, cs.clone(), stop.clone());
-            } else {
-                client::connect_to_peer(&target, &my_id2, &target, &pw2, None, cs.clone(), stop.clone());
-            }
-            return;
-        }
-
-        match open_peer_stream(&target, &my_id2) {
-            Ok((stream, signal_pk)) => {
-                if ft {
-                    client::run_client_on_stream_ft(
-                        stream, &my_id2, &target, &pw2, signal_pk, cs.clone(), stop.clone(),
-                    );
-                } else {
-                    client::run_client_on_stream(
-                        stream, &my_id2, &target, &pw2, signal_pk, cs.clone(), stop.clone(),
-                    );
-                }
-            }
-            Err(e) => {
-                if let Ok(mut s) = cs.lock() {
-                    s.status = "error".into();
-                    s.error = e;
-                }
-            }
-        }
-    });
+    thread::spawn(move || run_peer_session(&target, &my_id2, &pw2, ft, cs, stop));
 
     sciter::set_options(sciter::RuntimeOptions::GfxLayer(sciter::GFX_LAYER::CPU)).ok();
 
@@ -911,95 +916,7 @@ unsafe fn retry_connection_with_password(password: &str) {
     let cs = client_state;
     let stop = client_stop;
 
-    thread::spawn(move || {
-        if let Ok(mut s) = cs.lock() {
-            s.status = "connecting".into();
-        }
-
-        let signal_state = Arc::new(Mutex::new(signal::SignalState::default()));
-
-        match signal::send_connect_request(&my_id, &target_id, &signal_state) {
-            Ok(peer) => {
-                crate::config::write_log(&format!("[connect/retry] Got peer: addr={} public={}", crate::config::mask_ip(&peer.addr), crate::config::mask_ip(&peer.public_addr)));
-
-                let signal_pk = client::decode_peer_sign_pk(&peer.pk);
-                if signal_pk.is_none() {
-                    crate::config::write_log("[connect/retry] Signal reply carried no usable peer key");
-                }
-
-                let mut unique_addrs = Vec::new();
-                for addr in [&peer.addr, &peer.public_addr] {
-                    if !addr.is_empty() && !unique_addrs.contains(&addr.to_string()) {
-                        unique_addrs.push(addr.to_string());
-                    }
-                }
-
-                let mut connected = false;
-                for addr in &unique_addrs {
-                    crate::config::write_log(&format!("[connect/retry] Trying direct TCP to {}...", crate::config::mask_ip(&addr)));
-                    if is_ft {
-                        client::connect_to_peer_ft(addr, &my_id, &target_id, &pw, signal_pk, cs.clone(), stop.clone());
-                    } else {
-                        client::connect_to_peer(addr, &my_id, &target_id, &pw, signal_pk, cs.clone(), stop.clone());
-                    }
-                    if let Ok(s) = cs.lock() {
-                        if s.status == "connected" || s.status == "closed" || s.status == "error" {
-                            connected = true;
-                            break;
-                        }
-                    }
-                }
-
-                if !connected {
-                    crate::config::write_log(&format!("[connect/retry] Direct failed, trying TURN relay..."));
-                    if let Ok(mut s) = cs.lock() {
-                        s.status = "connecting".into();
-                        s.error.clear();
-                    }
-
-                    let relay_addr = if !peer.public_addr.is_empty() {
-                        &peer.public_addr
-                    } else {
-                        &peer.addr
-                    };
-
-                    let (ws_host, ws_port) = {
-                        let ss = signal_state.lock().unwrap();
-                        (ss.ws_host.clone(), ss.ws_port)
-                    };
-
-                    match turn::connect_via_turn(relay_addr, &target_id, &my_id, &ws_host, ws_port) {
-                        Ok(stream) => {
-                            crate::config::write_log(&format!("[connect/retry] Connected via TURN relay!"));
-                            if is_ft {
-                                client::run_client_on_stream_ft(
-                                    stream, &my_id, &target_id, &pw, signal_pk, cs.clone(), stop.clone(),
-                                );
-                            } else {
-                                client::run_client_on_stream(
-                                    stream, &my_id, &target_id, &pw, signal_pk, cs.clone(), stop.clone(),
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            crate::config::write_log(&format!("[connect/retry] TURN relay failed: {}", e));
-                            if let Ok(mut s) = cs.lock() {
-                                s.status = "error".into();
-                                s.error = "Could not connect (direct + relay failed)".into();
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                crate::config::write_log(&format!("[connect/retry] ConnectRequest failed: {}", e));
-                if let Ok(mut s) = cs.lock() {
-                    s.status = "error".into();
-                    s.error = e;
-                }
-            }
-        }
-    });
+    thread::spawn(move || run_peer_session(&target_id, &my_id, &pw, is_ft, cs, stop));
 }
 
 unsafe fn process_file_responses(
@@ -1088,6 +1005,13 @@ unsafe fn process_file_responses(
 
                 let jobs = FT_JOBS.as_mut().unwrap();
                 let mut refused_overwrite = false;
+                let is_dir_marker = jobs
+                    .get(&block.id)
+                    .and_then(|job| job.files.get(block.file_num as usize))
+                    .map_or(false, |path| path.is_empty());
+                if is_dir_marker {
+                    continue;
+                }
                 if let Some(job) = jobs.get_mut(&block.id) {
                     job.file_num = block.file_num;
                     let fnum = block.file_num as usize;
@@ -1157,7 +1081,7 @@ unsafe fn process_file_responses(
                     if let Some(job) = jobs.get_mut(&done.id) {
                         job.done_count += 1;
 
-                        if job.files.is_empty() || job.done_count >= job.files.len() {
+                        if job.files.is_empty() || job.done_count >= job.files.len() || done.file_num >= job.files.len() as i32 {
                             all_done = true;
                         } else {
                             all_done = false;

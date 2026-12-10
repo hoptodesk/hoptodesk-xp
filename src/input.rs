@@ -121,9 +121,25 @@ fn mouse_move_to_now(x: i32, y: i32) {
         mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE;
     }
 
+    *LAST_POINTER_MOVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+    INJECTED_POINTER_MOVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     unsafe {
         SendInput(1, &mut input, size_of::<INPUT>() as i32);
     }
+}
+
+static LAST_POINTER_MOVE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static INJECTED_POINTER_MOVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn injected_pointer_moves() -> usize {
+    INJECTED_POINTER_MOVES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn pointer_moved_within(window: std::time::Duration) -> bool {
+    LAST_POINTER_MOVE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .map_or(false, |at| at.elapsed() < window)
 }
 
 #[link(name = "user32")]

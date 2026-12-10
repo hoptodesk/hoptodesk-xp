@@ -214,6 +214,9 @@ impl FramedStream {
 
     pub fn recv_waiting(&mut self, max_messages: usize) -> (Vec<Vec<u8>>, Option<io::Error>) {
         let mut messages = Vec::new();
+        if !self.readable_now() {
+            return (messages, None);
+        }
         loop {
             match self.recv_msg() {
                 Ok(m) => messages.push(m),
@@ -225,6 +228,19 @@ impl FramedStream {
             }
         }
         (messages, None)
+    }
+
+    fn readable_now(&self) -> bool {
+        use std::os::windows::io::AsRawSocket;
+        use winapi::um::winsock2::{fd_set, select, timeval};
+        let mut readable: fd_set = unsafe { std::mem::zeroed() };
+        readable.fd_count = 1;
+        readable.fd_array[0] = self.stream.as_raw_socket() as _;
+        let no_wait = timeval { tv_sec: 0, tv_usec: 0 };
+        let ready = unsafe {
+            select(0, &mut readable, std::ptr::null_mut(), std::ptr::null_mut(), &no_wait)
+        };
+        ready != 0
     }
 
     pub fn bytes_waiting(&self) -> usize {
@@ -353,6 +369,30 @@ mod tests {
         let (messages, error) = reader.recv_waiting(256);
         assert!(messages.is_empty());
         assert!(error.is_none());
+    }
+
+    #[test]
+    fn recv_waiting_returns_at_once_when_nothing_waits() {
+        let (_writer, mut reader) = linked_pair();
+        reader.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let started = Instant::now();
+        let (messages, error) = reader.recv_waiting(256);
+        assert!(messages.is_empty());
+        assert!(error.is_none());
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn recv_waiting_does_not_wait_after_the_last_message() {
+        let (mut writer, mut reader) = linked_pair();
+        reader.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        writer.write_all(&framed(b"click")).unwrap();
+        thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        let (messages, error) = reader.recv_waiting(256);
+        assert!(error.is_none());
+        assert_eq!(messages, vec![b"click".to_vec()]);
+        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]

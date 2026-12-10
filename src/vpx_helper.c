@@ -6,6 +6,15 @@
 #include <vpx/vpx_image.h>
 #include <string.h>
 #include <stdlib.h>
+#if defined(_M_IX86)
+#include <mmintrin.h>
+#endif
+
+static void clear_mmx_state(void) {
+#if defined(_M_IX86)
+    _mm_empty();
+#endif
+}
 
 // Opaque encoder handle
 typedef struct {
@@ -85,6 +94,7 @@ int vpx_helper_encode(vpx_encoder_t *enc, unsigned char *yuv_data, int yuv_len,
     vpx_enc_frame_flags_t flags = force_keyframe ? VPX_EFLAG_FORCE_KF : 0;
     vpx_codec_err_t res = vpx_codec_encode(&enc->codec, img,
                                             enc->frame_count, 1, flags, VPX_DL_REALTIME);
+    clear_mmx_state();
     enc->frame_count++;
     if (res != VPX_CODEC_OK) return -(int)res - 100;
 
@@ -150,10 +160,12 @@ unsigned char* vpx_helper_dec_decode(vpx_decoder_t *dec, const unsigned char *da
     if (!dec || !data || data_len <= 0) return NULL;
 
     vpx_codec_err_t res = vpx_codec_decode(&dec->codec, data, (unsigned int)data_len, NULL, 0);
+    clear_mmx_state();
     if (res != VPX_CODEC_OK) return NULL;
 
     vpx_codec_iter_t iter = NULL;
     vpx_image_t *img = vpx_codec_get_frame(&dec->codec, &iter);
+    clear_mmx_state();
     if (!img) return NULL;
 
     int w = img->d_w;

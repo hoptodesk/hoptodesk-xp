@@ -549,10 +549,15 @@ unsafe extern "system" fn cm_timer_callback(
         let lines: Vec<&str> = content.lines().collect();
         if lines.len() > CM_CHAT_LINES_READ {
 
+            let (peer_id, peer_name, _) = read_peer_info(&session_id);
+            let peer_label = html_escape(if peer_name.is_empty() { &peer_id } else { &peer_name });
             let mut html = String::new();
             for line in &lines {
                 if let Some(colon) = line.find(':') {
-                    let from = &line[..colon];
+                    let from = match &line[..colon] {
+                        "Peer" if !peer_label.is_empty() => peer_label.as_str(),
+                        other => other,
+                    };
                     let text = &line[colon + 1..];
                     let escaped = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
                     html.push_str(&format!(

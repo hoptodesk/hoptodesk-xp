@@ -1053,7 +1053,7 @@ pub fn write_log(msg: &str) {
     let m = (secs % 3600) / 60;
     let s = secs % 60;
     let one_line: String = msg.chars().map(|c| if c.is_control() && c != '\t' { ' ' } else { c }).collect();
-    let line = format!("[{:02}:{:02}:{:02}] {}\n", h, m, s, one_line);
+    let line = format!("[{:02}:{:02}:{:02}] {}\r\n", h, m, s, one_line);
 
     let path = log_path();
     let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

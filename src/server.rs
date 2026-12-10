@@ -6,6 +6,7 @@ use crate::input;
 use crate::network::FramedStream;
 use crate::platform;
 use crate::protocol::message_proto;
+use crate::video_worker;
 use crate::vpx;
 use protobuf::Message;
 use std::collections::HashMap;
@@ -995,23 +996,6 @@ fn run_video_input_loop(
         return Err(io::Error::new(io::ErrorKind::Other, "No displays found"));
     }
 
-    let d = &displays[0];
-    let mut capturer = CapturerGDI::new(&d.name, d.width, d.height)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
-
-    let screen_width = d.width;
-    let screen_height = d.height;
-
-    let mut encoder = vpx::Vp8Encoder::new(screen_width as u32, screen_height as u32)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
-    crate::config::write_log(&format!("[server] VP8 encoder initialized ({}x{})", screen_width, screen_height));
-
-    let mut frame_buf = Vec::new();
-    let mut prev_frame_buf = Vec::new();
-    let mut last_screen_change = Instant::now();
-    let mut yuv_buf = Vec::new();
-
-    let base_bitrate_kbps = ((screen_width as u32).saturating_mul(screen_height as u32) / 100).max(200);
     let mut image_quality = message_proto::ImageQuality::NotSet;
     let mut quality_ratio: f32 = 1.0;
     let mut custom_fps: u32 = 0;
@@ -1020,28 +1004,31 @@ fn run_video_input_loop(
     let mut viewer_clipboard_off = option_yes(initial_option.disable_clipboard) == Some(true);
     let mut file_copy_paste = option_yes(initial_option.enable_file_transfer) == Some(true);
     lock_after_end.set(option_yes(initial_option.lock_after_session_end) == Some(true));
-    if (quality_ratio - 1.0).abs() > f32::EPSILON {
-        let kbps = ((base_bitrate_kbps as f32 * quality_ratio) as u32).max(200);
-        if !encoder.set_bitrate(kbps) {
-            crate::config::write_log(&format!("[server] set_bitrate({}) failed, keeping default", kbps));
-        }
-    }
-    let mut frame_interval = Duration::from_millis(1000 / video_target_fps(image_quality, custom_fps));
 
-    let display_x = d.x;
-    let display_y = d.y;
+    let d = &displays[0];
+    let (mut video, mut base_bitrate_kbps) = start_video(d, quality_ratio, video_frame_interval(image_quality, custom_fps))?;
+    let mut screen_width = d.width;
+    let mut screen_height = d.height;
+    let mut display_x = d.x;
+    let mut display_y = d.y;
+    let mut primary_size = capture::primary_screen_size();
+    let mut last_screen_check = Instant::now();
+    let mut failed_restart_size = None;
     let mut last_cursor_handle: usize = 0;
     let mut last_cursor_pos: (i32, i32) = (i32::MIN, i32::MIN);
     let mut last_cursor_check = Instant::now();
+    let mut injected_moves_at_last_change = input::injected_pointer_moves();
     let mut show_remote_cursor = option_yes(initial_option.show_remote_cursor) == Some(true);
 
     stream.set_read_timeout(Some(Duration::from_millis(1))).ok();
 
-    let mut last_frame = Instant::now();
     let mut last_clipboard_check = Instant::now();
     let mut last_clipboard_text = String::new();
     let clipboard_check_interval = Duration::from_secs(1);
-    let mut force_keyframe = true;
+    let session_started = Instant::now();
+    let mut last_message_at = Instant::now();
+    let mut end_reason = "stopped by the app";
+    let mut loop_stats = LoopStats::new();
 
     let mut last_cm_check = Instant::now();
     let mut last_keepalive = Instant::now();
@@ -1056,12 +1043,14 @@ fn run_video_input_loop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
+        let pass_started = Instant::now();
 
         if last_cm_check.elapsed() >= Duration::from_millis(500) {
             last_cm_check = Instant::now();
             if cm_disconnect_requested() {
                 crate::config::write_log("[server] CM user disconnected session");
                 send_session_close(stream);
+                end_reason = "closed on this computer";
                 break;
             }
         }
@@ -1071,6 +1060,12 @@ fn run_video_input_loop(
         }
 
         let (incoming, link_error) = stream.recv_waiting(MAX_PEER_MESSAGES_PER_PASS);
+        let received = incoming.len();
+        if received > 0 {
+            last_message_at = Instant::now();
+            loop_stats.messages += received;
+            loop_stats.max_batch = loop_stats.max_batch.max(received);
+        }
         for msg in merge_mouse_move_runs(parse_peer_messages(incoming)) {
             if let Some(message_proto::message::Union::Misc(ref misc)) = msg.union {
                 if let Some(message_proto::misc::Union::SwitchSidesRequest(ref req)) = misc.union {
@@ -1097,6 +1092,7 @@ fn run_video_input_loop(
                             .spawn();
                     }
 
+                    end_reason = "switched sides";
                     break 'session;
                 }
             }
@@ -1151,11 +1147,12 @@ fn run_video_input_loop(
                         _ => {}
                     }
                     if apply_video_option(opt, &mut image_quality, &mut quality_ratio, &mut custom_fps) {
-                        let kbps = ((base_bitrate_kbps as f32 * quality_ratio) as u32).max(200);
-                        if !encoder.set_bitrate(kbps) {
-                            crate::config::write_log(&format!("[server] set_bitrate({}) failed, keeping previous", kbps));
-                        }
-                        frame_interval = Duration::from_millis(1000 / video_target_fps(image_quality, custom_fps));
+                        let kbps = scaled_bitrate_kbps(base_bitrate_kbps, quality_ratio);
+                        video.send(video_worker::VideoCommand::Bitrate(kbps));
+                        video.send(video_worker::VideoCommand::FrameInterval(video_frame_interval(
+                            image_quality,
+                            custom_fps,
+                        )));
                         crate::config::write_log(&format!(
                             "[server] Video options applied: quality_ratio={:.2} kbps={} fps={}",
                             quality_ratio, kbps, video_target_fps(image_quality, custom_fps)
@@ -1204,7 +1201,7 @@ fn run_video_input_loop(
                     _ => false,
                 };
                 if refresh_requested {
-                    force_keyframe = true;
+                    video.send(video_worker::VideoCommand::Keyframe);
                     crate::config::write_log("[server] Refresh requested, forcing keyframe");
                 }
             }
@@ -1228,7 +1225,12 @@ fn run_video_input_loop(
             }
         }
         if let Some(e) = link_error {
-            crate::config::write_log(&format!("[server] Peer disconnected: {}", e));
+            crate::config::write_log(&format!(
+                "[server] Peer disconnected: {} (last message {} ms before)",
+                e,
+                last_message_at.elapsed().as_millis()
+            ));
+            end_reason = "peer disconnected";
             break;
         }
 
@@ -1357,7 +1359,9 @@ fn run_video_input_loop(
             td.from_client = false;
             let mut msg = message_proto::Message::new();
             msg.set_test_delay(td);
-            if stream.send_msg(&msg.write_to_bytes().map_err(io_err)?).is_err() {
+            if let Err(e) = stream.send_msg(&msg.write_to_bytes().map_err(io_err)?) {
+                crate::config::write_log(&format!("[server] Keepalive send error: {}", e));
+                end_reason = "keepalive send failed";
                 break;
             }
         }
@@ -1403,75 +1407,149 @@ fn run_video_input_loop(
                     let pos = (cs.x - display_x, cs.y - display_y);
                     if show_remote_cursor && pos != last_cursor_pos {
                         last_cursor_pos = pos;
-                        let mut cp = message_proto::CursorPosition::new();
-                        cp.x = pos.0;
-                        cp.y = pos.1;
-                        let mut msg = message_proto::Message::new();
-                        msg.set_cursor_position(cp);
-                        let _ = stream.send_msg(&msg.write_to_bytes().map_err(io_err)?);
+                        let injected_moves = input::injected_pointer_moves();
+                        let own_echo = is_own_pointer_echo(
+                            MOUSE_OWNER_SESSION.load(Ordering::SeqCst),
+                            session_id,
+                            injected_moves != injected_moves_at_last_change,
+                            input::pointer_moved_within(OWN_POINTER_ECHO_WINDOW),
+                        );
+                        injected_moves_at_last_change = injected_moves;
+                        if !own_echo {
+                            let mut cp = message_proto::CursorPosition::new();
+                            cp.x = pos.0;
+                            cp.y = pos.1;
+                            let mut msg = message_proto::Message::new();
+                            msg.set_cursor_position(cp);
+                            let _ = stream.send_msg(&msg.write_to_bytes().map_err(io_err)?);
+                        }
                     }
                 }
             }
         }
 
-        if now.duration_since(last_frame) >= frame_interval {
-            if let Err(e) = capturer.frame(&mut frame_buf) {
-                crate::config::write_log(&format!("[server] Capture error: {}", e));
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            }
-
-            let screen_changed = frame_buf != prev_frame_buf;
-            std::mem::swap(&mut frame_buf, &mut prev_frame_buf);
-            if screen_changed {
-                last_screen_change = now;
-            }
-            let screen_settled = !screen_changed && now.duration_since(last_screen_change) >= SCREEN_SETTLE_TIME;
-
-            if force_keyframe || !screen_settled {
-                vpx::bgra_to_i420(&prev_frame_buf, screen_width as usize, screen_height as usize, &mut yuv_buf);
-
-                match encoder.encode(&mut yuv_buf, force_keyframe) {
-                    Ok(encoded_frames) => {
-                        force_keyframe = false;
-                        if !encoded_frames.is_empty() {
-
-                            let mut evfs = message_proto::EncodedVideoFrames::new();
-                            for ef in &encoded_frames {
-                                let mut evf = message_proto::EncodedVideoFrame::new();
-                                evf.data = ef.data.clone().into();
-                                evf.key = ef.key;
-                                evf.pts = ef.pts;
-                                evfs.frames.push(evf);
-                            }
-
-                            let mut vf = message_proto::VideoFrame::new();
-                            vf.union = Some(message_proto::video_frame::Union::Vp8s(evfs));
-                            vf.display = 0;
-
-                            let mut msg = message_proto::Message::new();
-                            msg.set_video_frame(vf);
-
-                            if let Err(e) = stream.send_msg(&msg.write_to_bytes().map_err(io_err)?) {
-                                crate::config::write_log(&format!("[server] Send VP8 frame error: {}", e));
-                                break;
-                            }
+        if last_screen_check.elapsed() >= SCREEN_SIZE_CHECK_INTERVAL {
+            last_screen_check = Instant::now();
+            let size_now = capture::primary_screen_size();
+            if size_now != primary_size && size_now.0 > 0 && size_now.1 > 0 {
+                let restarted = capture::enumerate_displays().into_iter().next().map(|d| {
+                    start_video(&d, quality_ratio, video_frame_interval(image_quality, custom_fps)).map(|started| (d, started))
+                });
+                match restarted {
+                    Some(Ok((d, (new_video, new_base_bitrate_kbps)))) => {
+                        drop(std::mem::replace(&mut video, new_video));
+                        base_bitrate_kbps = new_base_bitrate_kbps;
+                        primary_size = size_now;
+                        failed_restart_size = None;
+                        screen_width = d.width;
+                        screen_height = d.height;
+                        display_x = d.x;
+                        display_y = d.y;
+                        last_cursor_pos = (i32::MIN, i32::MIN);
+                        crate::config::write_log(&format!(
+                            "[server] Screen size changed to {}x{}, video restarted",
+                            d.width, d.height
+                        ));
+                        if let Err(e) = stream.send_msg(&switch_display_msg(&d).write_to_bytes().unwrap_or_default()) {
+                            crate::config::write_log(&format!("[server] Send screen size error: {}", e));
+                            end_reason = "screen size send failed";
+                            break 'session;
                         }
                     }
-                    Err(e) => {
-                        crate::config::write_log(&format!("[server] VP8 encode error: {}", e));
+                    failed => {
+                        if failed_restart_size != Some(size_now) {
+                            failed_restart_size = Some(size_now);
+                            let reason = match failed {
+                                Some(Err(e)) => e.to_string(),
+                                _ => "no display found".to_string(),
+                            };
+                            crate::config::write_log(&format!(
+                                "[server] Screen size changed to {}x{}, video restart failed, will retry: {}",
+                                size_now.0, size_now.1, reason
+                            ));
+                        }
                     }
                 }
             }
+        }
 
-            last_frame = now;
-        } else {
+        let mut frames_sent = 0;
+        loop {
+            match video.next_frame() {
+                video_worker::NextFrame::Ready(frame) => {
+                    let send_started = Instant::now();
+                    if let Err(e) = stream.send_msg(&frame) {
+                        crate::config::write_log(&format!("[server] Send VP8 frame error: {}", e));
+                        end_reason = "video frame send failed";
+                        break 'session;
+                    }
+                    loop_stats.send.add(send_started.elapsed());
+                    loop_stats.bytes += frame.len();
+                    frames_sent += 1;
+                }
+                video_worker::NextFrame::NotYet => break,
+                video_worker::NextFrame::Stopped => {
+                    crate::config::write_log("[server] Video worker stopped");
+                    end_reason = "video worker stopped";
+                    break 'session;
+                }
+            }
+        }
+
+        loop_stats.longest_pass = loop_stats.longest_pass.max(pass_started.elapsed());
+        loop_stats.log_if_due();
+        if received == 0 && frames_sent == 0 {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
 
+    crate::config::write_log(&format!(
+        "[server] Session loop ended after {} s: {}",
+        session_started.elapsed().as_secs(),
+        end_reason
+    ));
     crate::clipboard_file::reset();
     Ok(())
+}
+
+struct LoopStats {
+    since: Instant,
+    messages: usize,
+    max_batch: usize,
+    bytes: usize,
+    send: video_worker::Timing,
+    longest_pass: Duration,
+}
+
+impl LoopStats {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            messages: 0,
+            max_batch: 0,
+            bytes: 0,
+            send: video_worker::Timing::default(),
+            longest_pass: Duration::ZERO,
+        }
+    }
+
+    fn log_if_due(&mut self) {
+        let elapsed = self.since.elapsed();
+        if elapsed < video_worker::STATS_EVERY {
+            return;
+        }
+        crate::config::write_log(&format!(
+            "[server] {}s: msgs={} max_batch={} frames={} kb={} send_ms={} longest_pass_ms={}",
+            elapsed.as_secs(),
+            self.messages,
+            self.max_batch,
+            self.send.count(),
+            self.bytes / 1024,
+            self.send,
+            self.longest_pass.as_millis()
+        ));
+        *self = Self::new();
+    }
 }
 
 fn handle_peer_message(msg: &message_proto::Message, session_id: u32, screen_w: i32, screen_h: i32, keyboard_enabled: bool, clipboard_enabled: bool) -> Option<message_proto::Message> {
@@ -1508,7 +1586,16 @@ fn handle_peer_message(msg: &message_proto::Message, session_id: u32, screen_w: 
 }
 
 const MAX_PEER_MESSAGES_PER_PASS: usize = 256;
-const SCREEN_SETTLE_TIME: Duration = Duration::from_secs(1);
+const OWN_POINTER_ECHO_WINDOW: Duration = Duration::from_millis(500);
+
+fn is_own_pointer_echo(
+    mouse_owner: u32,
+    session_id: u32,
+    injected_since_last_change: bool,
+    injected_just_now: bool,
+) -> bool {
+    mouse_owner == session_id && (injected_since_last_change || injected_just_now)
+}
 
 fn parse_peer_messages(raw: Vec<Vec<u8>>) -> Vec<message_proto::Message> {
     raw.iter()
@@ -1725,6 +1812,54 @@ fn map_keyboard_mode(ke: &message_proto::KeyEvent) {
         }
         _ => {}
     }
+}
+
+const SCREEN_SIZE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+fn bitrate_for_size_kbps(width: i32, height: i32) -> u32 {
+    ((width.max(0) as u32).saturating_mul(height.max(0) as u32) / 100).max(200)
+}
+
+fn scaled_bitrate_kbps(base_kbps: u32, quality_ratio: f32) -> u32 {
+    ((base_kbps as f32 * quality_ratio) as u32).max(200)
+}
+
+fn video_frame_interval(image_quality: message_proto::ImageQuality, custom_fps: u32) -> Duration {
+    Duration::from_millis(1000 / video_target_fps(image_quality, custom_fps))
+}
+
+fn start_video(
+    d: &capture::DisplayInfo,
+    quality_ratio: f32,
+    frame_interval: Duration,
+) -> io::Result<(video_worker::VideoWorker, u32)> {
+    let capturer = CapturerGDI::new(&d.name, d.width, d.height)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+    let mut encoder = vpx::Vp8Encoder::new(d.width as u32, d.height as u32)
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+    crate::config::write_log(&format!("[server] VP8 encoder initialized ({}x{})", d.width, d.height));
+    let base_kbps = bitrate_for_size_kbps(d.width, d.height);
+    if (quality_ratio - 1.0).abs() > f32::EPSILON {
+        let kbps = scaled_bitrate_kbps(base_kbps, quality_ratio);
+        if !encoder.set_bitrate(kbps) {
+            crate::config::write_log(&format!("[server] set_bitrate({}) failed, keeping default", kbps));
+        }
+    }
+    Ok((video_worker::VideoWorker::start(capturer, encoder, frame_interval), base_kbps))
+}
+
+fn switch_display_msg(d: &capture::DisplayInfo) -> message_proto::Message {
+    let mut sd = message_proto::SwitchDisplay::new();
+    sd.display = 0;
+    sd.x = d.x;
+    sd.y = d.y;
+    sd.width = d.width;
+    sd.height = d.height;
+    let mut misc = message_proto::Misc::new();
+    misc.set_switch_display(sd);
+    let mut msg = message_proto::Message::new();
+    msg.set_misc(misc);
+    msg
 }
 
 fn link_dashboard_response_msg(accepted: bool, reason: &str) -> message_proto::Message {
@@ -2072,7 +2207,6 @@ fn run_file_transfer_loop(
     let mut send_jobs: HashMap<i32, SendJob> = HashMap::new();
 
     let mut write_jobs: HashMap<i32, WriteJob> = HashMap::new();
-    let mut msg_count: u64 = 0;
     let mut timeout_count: u64 = 0;
 
     let mut delayed_dir_sent = false;
@@ -2110,6 +2244,11 @@ fn run_file_transfer_loop(
             }
         }
 
+        if next_ready_send(&send_jobs).is_some() && stream.bytes_waiting() == 0 {
+            send_pending_blocks(stream, &mut send_jobs)?;
+            continue;
+        }
+
         let data = match stream.recv_msg() {
             Ok(d) => d,
             Err(ref e) if e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::WouldBlock => {
@@ -2145,20 +2284,7 @@ fn run_file_transfer_loop(
             }
         };
 
-        msg_count += 1;
-        crate::config::write_log(&format!("[server/ft] Received message #{} ({} bytes)", msg_count, data.len()));
-
         if let Ok(msg) = message_proto::Message::parse_from_bytes(&data) {
-            let msg_type = match &msg.union {
-                Some(message_proto::message::Union::FileAction(_)) => "FileAction",
-                Some(message_proto::message::Union::FileResponse(_)) => "FileResponse",
-                Some(message_proto::message::Union::TestDelay(_)) => "TestDelay",
-                Some(message_proto::message::Union::Misc(_)) => "Misc",
-                Some(_) => "Other",
-                None => "None",
-            };
-            crate::config::write_log(&format!("[server/ft] Message type: {}", msg_type));
-
             match msg.union {
                 Some(message_proto::message::Union::FileAction(fa)) => {
                     handle_file_action(stream, fa, &mut send_jobs, &mut write_jobs, &mut show_hidden)?;
@@ -2195,15 +2321,105 @@ fn run_file_transfer_loop(
     Ok(())
 }
 
-struct SendJob {
+struct SendFile {
     path: String,
-    file_size: u64,
-    offset: u64,
-    done: bool,
-    confirmed: bool,
+    is_dir_marker: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum SendStage {
+    Announce,
+    Waiting,
+    Sending,
+}
+
+#[derive(Debug, PartialEq)]
+enum SendStep {
+    Digest(i32),
+    Wait,
+    Block(i32),
+    DirMarker(i32),
+    Done(i32),
+}
+
+enum SendAnswer {
+    Skip,
+    From(u64),
+}
+
+struct SendJob {
     id: i32,
-    file_num: i32,
+    files: Vec<SendFile>,
+    current: usize,
+    offset: u64,
     blk_id: u32,
+    stage: SendStage,
+}
+
+impl SendJob {
+    fn new(id: i32, files: Vec<SendFile>, first_file: i32) -> Self {
+        let current = if first_file > 0 && (first_file as usize) < files.len() {
+            first_file as usize
+        } else {
+            0
+        };
+        SendJob { id, files, current, offset: 0, blk_id: 0, stage: SendStage::Announce }
+    }
+
+    fn next_step(&self) -> SendStep {
+        let file_num = self.current as i32;
+        match self.files.get(self.current) {
+            None => SendStep::Done(self.files.len() as i32),
+            Some(f) if f.is_dir_marker => SendStep::DirMarker(file_num),
+            Some(_) => match self.stage {
+                SendStage::Announce => SendStep::Digest(file_num),
+                SendStage::Waiting => SendStep::Wait,
+                SendStage::Sending => SendStep::Block(file_num),
+            },
+        }
+    }
+
+    fn next_file(&mut self) {
+        self.current += 1;
+        self.offset = 0;
+        self.blk_id = 0;
+        self.stage = SendStage::Announce;
+    }
+
+    fn digest_sent(&mut self) {
+        self.stage = SendStage::Waiting;
+    }
+
+    fn confirm(&mut self, file_num: i32, answer: SendAnswer) -> bool {
+        if self.stage != SendStage::Waiting || file_num != self.current as i32 {
+            return false;
+        }
+        match answer {
+            SendAnswer::Skip => self.next_file(),
+            SendAnswer::From(offset) => {
+                self.offset = offset;
+                self.stage = SendStage::Sending;
+            }
+        }
+        true
+    }
+
+    fn block_sent(&mut self, len: usize) {
+        if len == 0 {
+            self.next_file();
+        } else {
+            self.offset += len as u64;
+            self.blk_id += 1;
+        }
+    }
+}
+
+fn next_ready_send(send_jobs: &HashMap<i32, SendJob>) -> Option<i32> {
+    send_jobs
+        .iter()
+        .filter(|(_, job)| job.next_step() != SendStep::Wait)
+        .map(|(id, _)| *id)
+        .min()
 }
 
 struct WriteJob {
@@ -2355,130 +2571,42 @@ fn handle_file_action(
             }
         }
         Some(message_proto::file_action::Union::Send(send_req)) => {
-
             let id = send_req.id;
             let path = send_req.path.clone();
-            let file_num = send_req.file_num;
-            let include_hidden = send_req.include_hidden;
-            crate::config::write_log(&format!("[server/ft] Send request (download): id={} path='{}' file_num={}", id, path, file_num));
+            crate::config::write_log(&format!("[server/ft] Send request (download): id={} path='{}' file_num={}", id, path, send_req.file_num));
 
             let p = std::path::Path::new(&path);
-            if p.is_file() {
-
-                let file_size = p.metadata().map(|m| m.len()).unwrap_or(0);
-
-                let mut entry = message_proto::FileEntry::new();
-                entry.name = String::new();
-                entry.entry_type = protobuf::EnumOrUnknown::new(message_proto::FileType::File);
-                entry.size = file_size;
-                if let Ok(meta) = p.metadata() {
-                    if let Ok(modified) = meta.modified() {
-                        if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
-                            entry.modified_time = dur.as_secs();
-                        }
-                    }
-                }
-                let mut fd = message_proto::FileDirectory::new();
-                fd.id = id;
-                fd.path = path.clone();
-                fd.entries.push(entry);
-                let mut fr_dir = message_proto::FileResponse::new();
-                fr_dir.set_dir(fd);
-                let mut msg_dir = message_proto::Message::new();
-                msg_dir.set_file_response(fr_dir);
-                stream.send_msg(&msg_dir.write_to_bytes().map_err(io_err)?)?;
-                crate::config::write_log(&format!("[server/ft] Sent Dir for single file: id={} name='{}' size={}", id, path, file_size));
-
-                let mut digest = message_proto::FileTransferDigest::new();
-                digest.id = id;
-                digest.file_num = file_num;
-                digest.file_size = file_size;
-                if let Ok(meta) = p.metadata() {
-                    if let Ok(modified) = meta.modified() {
-                        if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
-                            digest.last_modified = dur.as_secs();
-                        }
-                    }
-                }
-                let mut fr = message_proto::FileResponse::new();
-                fr.set_digest(digest);
-                let mut msg = message_proto::Message::new();
-                msg.set_file_response(fr);
-                stream.send_msg(&msg.write_to_bytes().map_err(io_err)?)?;
-                crate::config::write_log(&format!("[server/ft] Sent Digest: id={} file_num={} size={}", id, file_num, file_size));
-
-                send_jobs.insert(id * 1000 + file_num, SendJob {
-                    path: path.clone(),
-                    file_size,
-                    offset: 0,
-                    done: false,
-                    confirmed: false,
-                    id,
-                    file_num,
-                    blk_id: 0,
-                });
-                crate::config::write_log(&format!("[server/ft] Queued send job: id={} file_num={} size={}", id, file_num, file_size));
-            } else if p.is_dir() {
-
-                let recursive_files = file_transfer::get_recursive_files(&path, include_hidden)
+            if p.is_file() || p.is_dir() {
+                let entries = file_transfer::get_recursive_files(&path, send_req.include_hidden)
                     .unwrap_or_default();
-                crate::config::write_log(&format!("[server/ft] Recursive enumeration of '{}': {} files", path, recursive_files.len()));
+                let files: Vec<SendFile> = entries
+                    .iter()
+                    .map(|entry| SendFile {
+                        path: if entry.name.is_empty() {
+                            path.clone()
+                        } else {
+                            p.join(&entry.name).to_string_lossy().to_string()
+                        },
+                        is_dir_marker: entry.name.ends_with('/'),
+                    })
+                    .collect();
 
                 let mut fd = message_proto::FileDirectory::new();
                 fd.id = id;
                 fd.path = path.clone();
-                fd.entries = recursive_files.clone().into();
+                fd.entries = entries.into();
                 let mut fr = message_proto::FileResponse::new();
                 fr.set_dir(fd);
                 let mut msg = message_proto::Message::new();
                 msg.set_file_response(fr);
                 stream.send_msg(&msg.write_to_bytes().map_err(io_err)?)?;
 
-                let mut queued = 0;
-                for (i, entry) in recursive_files.iter().enumerate() {
-
-                    let file_path = std::path::Path::new(&path).join(&entry.name);
-                    let file_path_str = file_path.to_string_lossy().to_string();
-                    let fp = std::path::Path::new(&file_path_str);
-                    if !fp.exists() || !fp.is_file() { continue; }
-                    let file_size = fp.metadata().map(|m| m.len()).unwrap_or(0);
-                    let fnum = i as i32;
-
-                    let mut digest = message_proto::FileTransferDigest::new();
-                    digest.id = id;
-                    digest.file_num = fnum;
-                    digest.file_size = file_size;
-                    if let Ok(meta) = fp.metadata() {
-                        if let Ok(modified) = meta.modified() {
-                            if let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) {
-                                digest.last_modified = dur.as_secs();
-                            }
-                        }
-                    }
-                    let mut fr2 = message_proto::FileResponse::new();
-                    fr2.set_digest(digest);
-                    let mut msg2 = message_proto::Message::new();
-                    msg2.set_file_response(fr2);
-                    stream.send_msg(&msg2.write_to_bytes().map_err(io_err)?)?;
-
-                    send_jobs.insert(id * 1000 + fnum, SendJob {
-                        path: file_path_str,
-                        file_size,
-                        offset: 0,
-                        done: false,
-                        confirmed: false,
-                        id,
-                        file_num: fnum,
-                        blk_id: 0,
-                    });
-                    queued += 1;
-                }
-                crate::config::write_log(&format!("[server/ft] Queued {} send jobs for dir '{}'", queued, path));
+                crate::config::write_log(&format!("[server/ft] Queued send job: id={} files={} path='{}'", id, files.len(), path));
+                send_jobs.insert(id, SendJob::new(id, files, send_req.file_num));
             } else {
-
                 let mut err = message_proto::FileTransferError::new();
                 err.id = id;
-                err.file_num = file_num;
+                err.file_num = send_req.file_num;
                 err.error = "Not exists".to_string();
                 let mut fr = message_proto::FileResponse::new();
                 fr.set_error(err);
@@ -2489,36 +2617,16 @@ fn handle_file_action(
             }
         }
         Some(message_proto::file_action::Union::SendConfirm(confirm)) => {
-            let key = confirm.id * 1000 + confirm.file_num;
-            crate::config::write_log(&format!("[server/ft] SendConfirm: id={} file_num={} key={}", confirm.id, confirm.file_num, key));
-            if let Some(job) = send_jobs.get_mut(&key) {
-                job.confirmed = true;
-                match confirm.union {
-                    Some(message_proto::file_transfer_send_confirm_request::Union::Skip(true)) => {
-                        job.done = true;
-
-                        let mut done = message_proto::FileTransferDone::new();
-                        done.id = job.id;
-                        done.file_num = job.file_num;
-                        let mut fr = message_proto::FileResponse::new();
-                        fr.set_done(done);
-                        let mut msg = message_proto::Message::new();
-                        msg.set_file_response(fr);
-                        stream.send_msg(&msg.write_to_bytes().map_err(io_err)?)?;
-                    }
-                    Some(message_proto::file_transfer_send_confirm_request::Union::OffsetBlk(offset)) => {
-                        job.offset = offset as u64 * 128 * 1024;
-                        job.blk_id = offset;
-                        crate::config::write_log(&format!("[server/ft] SendConfirm: starting from offset blk={} byte_offset={}", offset, job.offset));
-                    }
-                    _ => {
-
-                        crate::config::write_log("[server/ft] SendConfirm: starting from beginning (no offset)");
-                    }
-                }
-            } else {
-                crate::config::write_log(&format!("[server/ft] SendConfirm: no job found for key={}", key));
-            }
+            let answer = match confirm.union {
+                Some(message_proto::file_transfer_send_confirm_request::Union::Skip(true)) => SendAnswer::Skip,
+                Some(message_proto::file_transfer_send_confirm_request::Union::OffsetBlk(offset)) => SendAnswer::From(offset as u64),
+                _ => SendAnswer::From(0),
+            };
+            let accepted = send_jobs
+                .get_mut(&confirm.id)
+                .map(|job| job.confirm(confirm.file_num, answer))
+                .unwrap_or(false);
+            crate::config::write_log(&format!("[server/ft] SendConfirm: id={} file_num={} accepted={}", confirm.id, confirm.file_num, accepted));
         }
         Some(message_proto::file_action::Union::Create(create)) => {
             if let Err(e) = std::fs::create_dir_all(&create.path) {
@@ -2552,13 +2660,8 @@ fn handle_file_action(
         }
         Some(message_proto::file_action::Union::Cancel(cancel)) => {
 
-            send_jobs.retain(|_, job| {
-                if job.id == cancel.id {
-                    false
-                } else {
-                    true
-                }
-            });
+            send_jobs.remove(&cancel.id);
+            write_jobs.retain(|_, job| job.id != cancel.id);
         }
         Some(message_proto::file_action::Union::Rename(rename)) => {
             let src = std::path::Path::new(&rename.path);
@@ -2635,27 +2738,19 @@ fn handle_file_response_server(
             }
         }
         Some(message_proto::file_response::Union::Done(done)) => {
-            let key = done.id * 1000 + done.file_num;
-            let resolved_key = if write_jobs.contains_key(&key) {
-                Some(key)
-            } else {
-                write_jobs.iter()
-                    .find(|(_, j)| j.id == done.id && !j.done)
-                    .map(|(k, _)| *k)
-            };
-            if let Some(k) = resolved_key {
-                if let Some(job) = write_jobs.get_mut(&k) {
-                    job.done = true;
-                    crate::config::write_log(&format!("[server/ft] Write complete: id={} file_num={} path='{}' size={}", done.id, job.file_num, job.path, job.offset));
-                    let mut echo = message_proto::FileTransferDone::new();
-                    echo.id = job.id;
-                    echo.file_num = job.file_num;
-                    let mut fr_echo = message_proto::FileResponse::new();
-                    fr_echo.set_done(echo);
-                    let mut msg_echo = message_proto::Message::new();
-                    msg_echo.set_file_response(fr_echo);
-                    stream.send_msg(&msg_echo.write_to_bytes().map_err(io_err)?)?;
-                }
+            let before = write_jobs.len();
+            write_jobs.retain(|_, job| job.id != done.id);
+            let closed = before - write_jobs.len();
+            if closed > 0 {
+                crate::config::write_log(&format!("[server/ft] Write complete: id={} file_num={} files={}", done.id, done.file_num, closed));
+                let mut echo = message_proto::FileTransferDone::new();
+                echo.id = done.id;
+                echo.file_num = done.file_num;
+                let mut fr_echo = message_proto::FileResponse::new();
+                fr_echo.set_done(echo);
+                let mut msg_echo = message_proto::Message::new();
+                msg_echo.set_file_response(fr_echo);
+                stream.send_msg(&msg_echo.write_to_bytes().map_err(io_err)?)?;
             } else {
                 crate::config::write_log(&format!("[server/ft] Done for unknown job: id={} file_num={}", done.id, done.file_num));
             }
@@ -2665,71 +2760,110 @@ fn handle_file_response_server(
     Ok(())
 }
 
+fn send_file_response(stream: &mut FramedStream, fr: message_proto::FileResponse) -> io::Result<()> {
+    let mut msg = message_proto::Message::new();
+    msg.set_file_response(fr);
+    stream.send_msg(&msg.write_to_bytes().map_err(io_err)?)
+}
+
 fn send_pending_blocks(
     stream: &mut FramedStream,
     send_jobs: &mut HashMap<i32, SendJob>,
 ) -> io::Result<()> {
-    let keys: Vec<i32> = send_jobs.keys().cloned().collect();
-    for key in keys {
-        let job = match send_jobs.get_mut(&key) {
-            Some(j) if !j.done && j.confirmed => j,
-            _ => continue,
-        };
+    let id = match next_ready_send(send_jobs) {
+        Some(id) => id,
+        None => return Ok(()),
+    };
+    let job = match send_jobs.get_mut(&id) {
+        Some(job) => job,
+        None => return Ok(()),
+    };
+    let mut finished = false;
 
-        if job.offset >= job.file_size {
-
-            let mut done = message_proto::FileTransferDone::new();
-            done.id = job.id;
-            done.file_num = job.file_num;
-            let mut fr = message_proto::FileResponse::new();
-            fr.set_done(done);
-            let mut msg = message_proto::Message::new();
-            msg.set_file_response(fr);
-            stream.send_msg(&msg.write_to_bytes().map_err(io_err)?)?;
-            job.done = true;
-            continue;
-        }
-
-        if job.blk_id == 0 {
-            crate::config::write_log(&format!("[server/ft] Starting block send: id={} file='{}' size={}", job.id, job.path, job.file_size));
-        }
-        match file_transfer::read_file_block(&job.path, job.offset) {
-            Ok(data) => {
-                let data_len = data.len() as u64;
-                let mut block = message_proto::FileTransferBlock::new();
-                block.id = job.id;
-                block.file_num = job.file_num;
-                block.data = data.into();
-                block.compressed = false;
-                block.blk_id = job.blk_id;
-                let mut fr = message_proto::FileResponse::new();
-                fr.set_block(block);
-                let mut msg = message_proto::Message::new();
-                msg.set_file_response(fr);
-                stream.send_msg(&msg.write_to_bytes().map_err(io_err)?)?;
-
-                job.offset += data_len;
-                job.blk_id += 1;
-                if job.blk_id % 100 == 0 {
-                    crate::config::write_log(&format!("[server/ft] Sending blocks: id={} blk={} offset={}/{}", job.id, job.blk_id, job.offset, job.file_size));
+    match job.next_step() {
+        SendStep::Wait => {}
+        SendStep::Digest(file_num) => {
+            let path = job.files[job.current].path.clone();
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {
+                    let mut digest = message_proto::FileTransferDigest::new();
+                    digest.id = id;
+                    digest.file_num = file_num;
+                    digest.file_size = meta.len();
+                    digest.last_modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let mut fr = message_proto::FileResponse::new();
+                    fr.set_digest(digest);
+                    send_file_response(stream, fr)?;
+                    crate::config::write_log(&format!("[server/ft] Sent Digest: id={} file_num={} size={}", id, file_num, meta.len()));
+                    job.digest_sent();
+                }
+                _ => {
+                    crate::config::write_log(&format!("[server/ft] File gone before send: id={} file_num={} path='{}'", id, file_num, path));
+                    job.next_file();
                 }
             }
-            Err(e) => {
-                let mut err = message_proto::FileTransferError::new();
-                err.id = job.id;
-                err.file_num = job.file_num;
-                err.error = e.to_string();
-                let mut fr = message_proto::FileResponse::new();
-                fr.set_error(err);
-                let mut msg = message_proto::Message::new();
-                msg.set_file_response(fr);
-                stream.send_msg(&msg.write_to_bytes().map_err(io_err)?)?;
-                job.done = true;
+        }
+        SendStep::DirMarker(file_num) => {
+            let mut block = message_proto::FileTransferBlock::new();
+            block.id = id;
+            block.file_num = file_num;
+            let mut fr = message_proto::FileResponse::new();
+            fr.set_block(block);
+            send_file_response(stream, fr)?;
+            job.next_file();
+        }
+        SendStep::Block(file_num) => {
+            let path = job.files[job.current].path.clone();
+            match file_transfer::read_file_block(&path, job.offset) {
+                Ok(data) => {
+                    let len = data.len();
+                    let mut block = message_proto::FileTransferBlock::new();
+                    block.id = id;
+                    block.file_num = file_num;
+                    block.data = data.into();
+                    block.compressed = false;
+                    block.blk_id = job.blk_id;
+                    let mut fr = message_proto::FileResponse::new();
+                    fr.set_block(block);
+                    send_file_response(stream, fr)?;
+                    if job.blk_id % 100 == 0 {
+                        crate::config::write_log(&format!("[server/ft] Sending blocks: id={} file_num={} blk={} offset={}", id, file_num, job.blk_id, job.offset));
+                    }
+                    job.block_sent(len);
+                }
+                Err(e) => {
+                    crate::config::write_log(&format!("[server/ft] Read error: id={} file_num={} path='{}' err={}", id, file_num, path, e));
+                    let mut err = message_proto::FileTransferError::new();
+                    err.id = id;
+                    err.file_num = file_num;
+                    err.error = e.to_string();
+                    let mut fr = message_proto::FileResponse::new();
+                    fr.set_error(err);
+                    send_file_response(stream, fr)?;
+                    finished = true;
+                }
             }
+        }
+        SendStep::Done(file_num) => {
+            let mut done = message_proto::FileTransferDone::new();
+            done.id = id;
+            done.file_num = file_num;
+            let mut fr = message_proto::FileResponse::new();
+            fr.set_done(done);
+            send_file_response(stream, fr)?;
+            crate::config::write_log(&format!("[server/ft] Send complete: id={} files={}", id, file_num));
+            finished = true;
         }
     }
 
-    send_jobs.retain(|_, job| !job.done);
+    if finished {
+        send_jobs.remove(&id);
+    }
     Ok(())
 }
 
@@ -2740,6 +2874,21 @@ fn io_err<E: std::fmt::Display>(e: E) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_cursor_check_does_not_echo_the_owners_own_move() {
+        assert!(is_own_pointer_echo(7, 7, true, false));
+    }
+
+    #[test]
+    fn a_viewer_without_the_mouse_still_gets_every_move() {
+        assert!(!is_own_pointer_echo(7, 8, true, true));
+    }
+
+    #[test]
+    fn a_move_the_app_did_not_make_is_reported() {
+        assert!(!is_own_pointer_echo(7, 7, false, false));
+    }
 
     fn mouse(mask: i32, x: i32) -> message_proto::Message {
         let mut me = message_proto::MouseEvent::new();
@@ -2764,6 +2913,95 @@ mod tests {
                 _ => (-1, -1),
             })
             .collect()
+    }
+
+    fn send_job(markers: &[bool]) -> SendJob {
+        let files = markers
+            .iter()
+            .map(|m| SendFile { path: String::new(), is_dir_marker: *m })
+            .collect();
+        SendJob::new(7, files, 0)
+    }
+
+    fn send_whole_file(job: &mut SendJob, file_num: i32) {
+        assert_eq!(job.next_step(), SendStep::Digest(file_num));
+        job.digest_sent();
+        assert_eq!(job.next_step(), SendStep::Wait);
+        assert!(job.confirm(file_num, SendAnswer::From(0)));
+        assert_eq!(job.next_step(), SendStep::Block(file_num));
+        job.block_sent(10);
+        assert_eq!(job.next_step(), SendStep::Block(file_num));
+        job.block_sent(0);
+    }
+
+    #[test]
+    fn a_folder_is_sent_one_file_at_a_time_with_one_done_at_the_end() {
+        let mut job = send_job(&[false, false, false, false]);
+        for file_num in 0..4 {
+            send_whole_file(&mut job, file_num);
+        }
+        assert_eq!(job.next_step(), SendStep::Done(4));
+    }
+
+    #[test]
+    fn a_skipped_file_moves_on_without_ending_the_job() {
+        let mut job = send_job(&[false, false, false]);
+        send_whole_file(&mut job, 0);
+        assert_eq!(job.next_step(), SendStep::Digest(1));
+        job.digest_sent();
+        assert!(job.confirm(1, SendAnswer::Skip));
+        send_whole_file(&mut job, 2);
+        assert_eq!(job.next_step(), SendStep::Done(3));
+    }
+
+    #[test]
+    fn an_empty_file_still_gets_its_closing_block() {
+        let mut job = send_job(&[false]);
+        job.digest_sent();
+        assert!(job.confirm(0, SendAnswer::From(0)));
+        assert_eq!(job.next_step(), SendStep::Block(0));
+        job.block_sent(0);
+        assert_eq!(job.next_step(), SendStep::Done(1));
+    }
+
+    #[test]
+    fn a_confirm_for_another_file_or_before_the_digest_is_ignored() {
+        let mut job = send_job(&[false, false]);
+        assert!(!job.confirm(0, SendAnswer::From(0)));
+        job.digest_sent();
+        assert!(!job.confirm(1, SendAnswer::From(0)));
+        assert_eq!(job.next_step(), SendStep::Wait);
+        assert!(job.confirm(0, SendAnswer::From(0)));
+        assert!(!job.confirm(0, SendAnswer::Skip));
+        assert_eq!(job.next_step(), SendStep::Block(0));
+    }
+
+    #[test]
+    fn a_resume_starts_at_the_byte_the_viewer_names() {
+        let mut job = send_job(&[false]);
+        job.digest_sent();
+        assert!(job.confirm(0, SendAnswer::From(4096)));
+        assert_eq!(job.offset, 4096);
+    }
+
+    #[test]
+    fn an_empty_folder_marker_needs_no_confirm() {
+        let mut job = send_job(&[true, false]);
+        assert_eq!(job.next_step(), SendStep::DirMarker(0));
+        job.next_file();
+        assert_eq!(job.next_step(), SendStep::Digest(1));
+    }
+
+    #[test]
+    fn the_lowest_ready_job_goes_first_and_waiting_jobs_are_passed_over() {
+        let mut jobs: HashMap<i32, SendJob> = HashMap::new();
+        jobs.insert(9, send_job(&[false]));
+        jobs.insert(3, send_job(&[false]));
+        assert_eq!(next_ready_send(&jobs), Some(3));
+        jobs.get_mut(&3).unwrap().digest_sent();
+        assert_eq!(next_ready_send(&jobs), Some(9));
+        jobs.get_mut(&9).unwrap().digest_sent();
+        assert_eq!(next_ready_send(&jobs), None);
     }
 
     #[test]

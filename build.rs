@@ -30,16 +30,23 @@ fn main() {
     println!("cargo:rustc-link-lib=shell32");
     println!("cargo:rustc-link-lib=advapi32");
 
-    let vcpkg_root = std::env::var("VCPKG_ROOT").unwrap_or_else(|_| "C:/vcpkg".to_string());
-    println!("cargo:rustc-link-search=native={}/installed/x86-windows-static/lib", vcpkg_root);
+    let target_features = std::env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let vpx_root = if target_features.split(',').any(|feature| feature == "sse2") {
+        let vcpkg_root = std::env::var("VCPKG_ROOT").unwrap_or_else(|_| "C:/vcpkg".to_string());
+        format!("{}/installed/x86-windows-static", vcpkg_root)
+    } else {
+        println!("cargo:rerun-if-env-changed=VPX_NOSSE_ROOT");
+        std::env::var("VPX_NOSSE_ROOT").unwrap_or_else(|_| "C:/build/vpx-rtcd".to_string())
+    };
+    println!("cargo:rustc-link-search=native={}/lib", vpx_root);
+    println!("cargo:rerun-if-changed={}/lib/vpx.lib", vpx_root);
     println!("cargo:rustc-link-lib=static=vpx");
 
     #[cfg(target_os = "windows")]
     {
-        let vcpkg_inc = format!("{}/installed/x86-windows-static/include", vcpkg_root);
         cc::Build::new()
             .file("src/vpx_helper.c")
-            .include(&vcpkg_inc)
+            .include(format!("{}/include", vpx_root))
             .compile("vpx_helper");
     }
 

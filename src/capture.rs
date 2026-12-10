@@ -19,6 +19,8 @@ pub struct CapturerGDI {
     height: i32,
 }
 
+unsafe impl Send for CapturerGDI {}
+
 impl CapturerGDI {
     pub fn new(name: &[u16], width: i32, height: i32) -> Result<Self, Box<dyn std::error::Error>> {
         unsafe {
@@ -153,14 +155,18 @@ pub struct DisplayInfo {
     pub y: i32,
 }
 
+pub fn primary_screen_size() -> (i32, i32) {
+    use winapi::um::winuser::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+}
+
 pub fn enumerate_displays() -> Vec<DisplayInfo> {
-    use winapi::um::winuser::{EnumDisplayDevicesW, EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    use winapi::um::winuser::{EnumDisplayDevicesW, EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS};
     use winapi::um::wingdi::DISPLAY_DEVICEW;
 
     const DISPLAY_DEVICE_ACTIVE: u32 = 0x00000001;
     const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x00000004;
-    let primary_w = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    let primary_h = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let (primary_w, primary_h) = primary_screen_size();
 
     let mut displays = Vec::new();
     let mut device: DISPLAY_DEVICEW = unsafe { std::mem::zeroed() };
