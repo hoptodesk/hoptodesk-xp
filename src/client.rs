@@ -1022,7 +1022,7 @@ fn run_client_inner(
             }
         }
 
-        if last_clipboard_check.elapsed() >= Duration::from_millis(500) {
+        if last_clipboard_check.elapsed() >= Duration::from_millis(500) && clipboard_allowed(&client_state) {
             last_clipboard_check = Instant::now();
 
             if crate::clipboard_file::take_forget_last_text() {
@@ -1089,6 +1089,10 @@ fn run_client_inner(
                 Some(message_proto::message::Union::CursorPosition(_cp)) => {
 
                 }
+                Some(message_proto::message::Union::Clipboard(_))
+                | Some(message_proto::message::Union::MultiClipboards(_))
+                | Some(message_proto::message::Union::Cliprdr(_))
+                    if !clipboard_allowed(&client_state) => {}
                 Some(message_proto::message::Union::Clipboard(cb)) => {
                     crate::clipboard::handle_clipboard_message(&cb);
                 }
@@ -1236,6 +1240,10 @@ fn apply_permission_info(misc: &message_proto::Misc, client_state: &Arc<Mutex<Cl
         Ok(message_proto::permission_info::Permission::Clipboard) => state.clipboard_enabled = pi.enabled,
         _ => {}
     }
+}
+
+fn clipboard_allowed(client_state: &Arc<Mutex<ClientState>>) -> bool {
+    client_state.lock().map_or(false, |s| !s.file_transfer_mode && s.clipboard_enabled)
 }
 
 fn handle_misc_from_server(misc: &message_proto::Misc, client_state: &Arc<Mutex<ClientState>>) -> bool {

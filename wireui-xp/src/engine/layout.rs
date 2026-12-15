@@ -159,6 +159,134 @@ impl TextSystem {
         layout.align(max_width, align);
         layout
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_text_layout(
+        &mut self,
+        text: &str,
+        font_size: f32,
+        font_weight: u16,
+        families: &[String],
+        color: [f32; 4],
+        max_width: Option<f32>,
+        align: parley::layout::Alignment,
+        scale: f32,
+        line_height: Option<f32>,
+        letter_spacing: f32,
+        nowrap: bool,
+    ) -> parley::Layout<ColorBrush> {
+        let mut layout = self.build_layout(
+            text,
+            font_size,
+            font_weight,
+            families,
+            color,
+            max_width,
+            align,
+            scale,
+            line_height,
+            letter_spacing,
+            nowrap,
+        );
+        let Some(width) = max_width.filter(|_| !nowrap && text.chars().any(is_thai_letter)) else {
+            return layout;
+        };
+        let mut text = text.replace('\u{2715}', "\u{00D7}");
+        for may_break in [
+            thai_syllable_start as fn(char, char) -> bool,
+            thai_cluster_edge,
+        ] {
+            let too_wide = lines_wider_than(&layout, width);
+            if too_wide.is_empty() {
+                break;
+            }
+            if let Some(broken) = with_line_breaks(&text, &too_wide, may_break) {
+                layout = self.build_layout(
+                    &broken,
+                    font_size,
+                    font_weight,
+                    families,
+                    color,
+                    max_width,
+                    align,
+                    scale,
+                    line_height,
+                    letter_spacing,
+                    nowrap,
+                );
+                text = broken;
+            }
+        }
+        layout
+    }
+}
+
+pub fn line_ink_width(line: &parley::layout::Line<'_, ColorBrush>) -> f32 {
+    let trailing: f32 = line
+        .runs()
+        .flat_map(|run| {
+            run.clusters()
+                .map(|c| (c.is_space_or_nbsp(), c.advance()))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>()
+        .iter()
+        .rev()
+        .take_while(|(space, _)| *space)
+        .map(|(_, advance)| advance)
+        .sum();
+    line.metrics().advance - trailing
+}
+
+fn lines_wider_than(layout: &parley::Layout<ColorBrush>, width: f32) -> Vec<std::ops::Range<usize>> {
+    layout
+        .lines()
+        .filter(|line| line_ink_width(line) > width + 0.5)
+        .map(|line| line.text_range())
+        .collect()
+}
+
+fn with_line_breaks(
+    text: &str,
+    ranges: &[std::ops::Range<usize>],
+    may_break: fn(char, char) -> bool,
+) -> Option<String> {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut before = None;
+    let mut added = false;
+    for (i, c) in text.char_indices() {
+        if let Some(b) = before {
+            if may_break(b, c) && ranges.iter().any(|r| r.start < i && i < r.end) {
+                out.push('\u{200B}');
+                added = true;
+            }
+        }
+        out.push(c);
+        before = Some(c);
+    }
+    added.then_some(out)
+}
+
+fn is_thai_letter(c: char) -> bool {
+    ('\u{0E01}'..='\u{0E4F}').contains(&c)
+}
+
+fn is_thai_leading_vowel(c: char) -> bool {
+    ('\u{0E40}'..='\u{0E44}').contains(&c)
+}
+
+fn thai_cluster_edge(before: char, after: char) -> bool {
+    is_thai_letter(before)
+        && is_thai_letter(after)
+        && !is_thai_leading_vowel(before)
+        && !matches!(before, '\u{0E31}' | '\u{0E47}')
+        && !matches!(after, '\u{0E2F}'..='\u{0E3A}' | '\u{0E45}'..='\u{0E4E}')
+}
+
+fn thai_syllable_start(before: char, after: char) -> bool {
+    thai_cluster_edge(before, after)
+        && (is_thai_leading_vowel(after)
+            || matches!(before, '\u{0E2F}' | '\u{0E30}' | '\u{0E33}' | '\u{0E46}'))
 }
 
 pub fn layout_document(
@@ -230,7 +358,7 @@ pub fn layout_document(
                 AvailableSpace::MaxContent => None,
             });
             let mut ts = ts.borrow_mut();
-            let layout = ts.build_layout(
+            let layout = ts.build_text_layout(
                 &text,
                 ctx.font_size,
                 ctx.font_weight,
@@ -280,7 +408,7 @@ pub fn layout_document(
             let style = styles.get(&dom_key).cloned().unwrap_or_default();
             let transformed = style.text_transform.apply(text);
             let mut ts = ts.borrow_mut();
-            let layout = ts.build_layout(
+            let layout = ts.build_text_layout(
                 &transformed,
                 style.font_size,
                 style.font_weight,
@@ -927,5 +1055,43 @@ fn collect_rects(
     let children = tree.children(id).unwrap_or_default();
     for child in children {
         collect_rects(tree, child, abs, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn marked(text: &str, may_break: fn(char, char) -> bool) -> String {
+        with_line_breaks(text, &[0..text.len()], may_break)
+            .unwrap_or_else(|| text.to_string())
+            .replace('\u{200B}', "|")
+    }
+
+    #[test]
+    fn thai_syllable_breaks_fall_before_leading_vowels() {
+        assert_eq!(
+            marked("การเชื่อมต่อโดยตรงอาจเป็นไปไม่ได้", thai_syllable_start),
+            "การ|เชื่อมต่อ|โดยตรงอาจ|เป็น|ไป|ไม่|ได้"
+        );
+        assert_eq!(marked("ทำงานและเล่น", thai_syllable_start), "ทำ|งาน|และ|เล่น");
+        assert_eq!(marked("HopToDesk 1.46", thai_syllable_start), "HopToDesk 1.46");
+    }
+
+    #[test]
+    fn thai_cluster_breaks_keep_marks_and_vowels_on_their_letter() {
+        assert_eq!(marked("เป็นกันเอง", thai_cluster_edge), "เป็น|กัน|เอ|ง");
+        assert_eq!(marked("ไม่ได้", thai_cluster_edge), "ไม่|ได้");
+        assert_eq!(marked("๑๒๓ ก๑", thai_cluster_edge), "๑๒๓ ก๑");
+        let thai = std::fs::read_to_string("../src/lang/th.rs").unwrap();
+        let attached = |c: char| matches!(c, '\u{0E2F}'..='\u{0E3A}' | '\u{0E45}'..='\u{0E4E}');
+        let holds_next = |c: char| matches!(c, '\u{0E31}' | '\u{0E40}'..='\u{0E44}' | '\u{0E47}');
+        for line in thai.lines() {
+            let broken: Vec<char> = marked(line, thai_cluster_edge).chars().collect();
+            for w in broken.windows(3).filter(|w| w[1] == '|') {
+                assert!(is_thai_letter(w[0]) && is_thai_letter(w[2]), "{line}");
+                assert!(!attached(w[2]) && !holds_next(w[0]), "{line}");
+            }
+        }
     }
 }

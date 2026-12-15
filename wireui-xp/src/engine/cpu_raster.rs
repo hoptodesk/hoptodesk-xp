@@ -13,6 +13,32 @@ use kurbo::{self, Affine};
 use peniko::{Blob, Color, Fill, Font};
 
 pub fn rasterize(list: &DisplayList, width: u32, height: u32) -> Pixmap {
+    rasterize_region(list, 0, 0, width, height)
+}
+
+const REGION_EDGE_MARGIN: u32 = 4;
+
+pub fn rasterize_part(list: &DisplayList, x: u32, y: u32, width: u32, height: u32, full_w: u32, full_h: u32) -> Pixmap {
+    let x0 = x.saturating_sub(REGION_EDGE_MARGIN);
+    let y0 = y.saturating_sub(REGION_EDGE_MARGIN);
+    let x1 = (x + width + REGION_EDGE_MARGIN).min(full_w).max(x + width);
+    let y1 = (y + height + REGION_EDGE_MARGIN).min(full_h).max(y + height);
+    let padded = rasterize_region(list, x0 as i32, y0 as i32, x1 - x0, y1 - y0);
+    if (x0, y0, x1 - x0, y1 - y0) == (x, y, width, height) {
+        return padded;
+    }
+    let mut out = Pixmap::new(width.max(1), height.max(1)).expect("pixmap");
+    let row = width as usize * 4;
+    let stride = (x1 - x0) as usize * 4;
+    let left = (x - x0) as usize * 4;
+    for j in 0..height as usize {
+        let src = (j + (y - y0) as usize) * stride + left;
+        out.data_mut()[j * row..(j + 1) * row].copy_from_slice(&padded.data()[src..src + row]);
+    }
+    out
+}
+
+pub fn rasterize_region(list: &DisplayList, x: i32, y: i32, width: u32, height: u32) -> Pixmap {
     let t0 = std::time::Instant::now();
     let w = width.clamp(1, 16384);
     let h = height.clamp(1, 16384);
@@ -25,7 +51,7 @@ pub fn rasterize(list: &DisplayList, width: u32, height: u32) -> Pixmap {
         clips: Vec::new(),
         groups: Vec::new(),
     };
-    st.run(list, Affine::IDENTITY, &mut pm);
+    st.run(list, Affine::translate((-(x as f64), -(y as f64))), &mut pm);
     let ms = t0.elapsed().as_millis();
     if ms > 30 && std::env::var_os("WIREUI_PERF").is_some() {
         eprintln!("wireui-cpu: slow frame {}x{} {}ms", w, h, ms);
@@ -346,10 +372,11 @@ impl Raster {
         let sigma = (std_dev * scale.max(0.01)).min(100.0);
         let pad = (sigma * 3.0).ceil();
         let dev = t.transform_rect_bbox(rect);
-        let x0 = (dev.x0 - pad).floor().max(-(self.w as f64)) as i32;
-        let y0 = (dev.y0 - pad).floor().max(-(self.h as f64)) as i32;
-        let x1 = (dev.x1 + pad).ceil().min(2.0 * self.w as f64) as i32;
-        let y1 = (dev.y1 + pad).ceil().min(2.0 * self.h as f64) as i32;
+        let reach = 2.0 * pad + 2.0;
+        let x0 = (dev.x0 - pad).floor().max(-(self.w as f64) - reach) as i32;
+        let y0 = (dev.y0 - pad).floor().max(-(self.h as f64) - reach) as i32;
+        let x1 = (dev.x1 + pad).ceil().min(2.0 * self.w as f64 + reach) as i32;
+        let y1 = (dev.y1 + pad).ceil().min(2.0 * self.h as f64 + reach) as i32;
         let (tw, th) = ((x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32);
         let mut tmp = match Pixmap::new(tw, th) {
             Some(p) => p,

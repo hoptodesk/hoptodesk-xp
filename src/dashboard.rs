@@ -18,8 +18,11 @@ const RECONNECT_DELAY_BASE_SECS: u64 = 1;
 const RECONNECT_DELAY_MAX_SECS: u64 = 10;
 const WS_READ_TIMEOUT_SECS: u64 = 90;
 const WS_LOOP_TICK_MS: u64 = 1000;
+const GOODBYE_REPLY_WAIT: Duration = Duration::from_millis(300);
 const MAX_PENDING_SESSION_EVENTS: usize = 64;
 const MAX_PENDING_MCP_REPLIES: usize = 32;
+const DASHBOARD_PASSWORD_MIN_CHARS: usize = 8;
+const DASHBOARD_PASSWORD_MAX_CHARS: usize = 128;
 
 #[derive(Clone)]
 struct SessionMeta {
@@ -575,6 +578,11 @@ fn handle_incoming_message(text: &str) -> Result<Option<(String, serde_json::Val
                             }
                         }
                     }
+                    "settings:password" => {
+                        if let Some(data) = arr.get(1) {
+                            return Ok(Some(("settings:password_result".to_string(), apply_dashboard_password(data))));
+                        }
+                    }
                     "mcp:request" => {
                         if let Some(data) = arr.get(1) {
                             let request_id = data["request_id"].as_str().unwrap_or("").to_string();
@@ -607,6 +615,22 @@ fn handle_incoming_message(text: &str) -> Result<Option<(String, serde_json::Val
     Ok(None)
 }
 
+fn apply_dashboard_password(data: &serde_json::Value) -> serde_json::Value {
+    let change_id = data["change_id"].clone();
+    let password = data["password"].as_str().unwrap_or_default();
+    let chars = password.chars().count();
+    if chars < DASHBOARD_PASSWORD_MIN_CHARS || chars > DASHBOARD_PASSWORD_MAX_CHARS {
+        return serde_json::json!({ "change_id": change_id, "ok": false, "error": "invalid_password" });
+    }
+    let ok = config::Config::set_permanent_password(password);
+    config::write_log(&format!("[dashboard] Connection password change {}", if ok { "applied" } else { "not kept" }));
+    if ok {
+        serde_json::json!({ "change_id": change_id, "ok": true })
+    } else {
+        serde_json::json!({ "change_id": change_id, "ok": false, "error": "not_kept" })
+    }
+}
+
 fn dashboard_ws_loop(dashboard_user_id: &str, link_attempts: &mut LinkAttempts) -> Result<(), String> {
     let link_generation = LINK_GENERATION.load(Ordering::SeqCst);
     let (ws_host, ws_port, ws_path) = ws_endpoint();
@@ -618,6 +642,7 @@ fn dashboard_ws_loop(dashboard_user_id: &str, link_attempts: &mut LinkAttempts) 
 
     let mut ws = WssClient::connect(&ws_host, ws_port, &path)
         .map_err(|e| format!("WSS connect failed: {}", e))?;
+    let _power_link = crate::power::track_with_goodbye("dashboard", ws.socket());
 
     let open_msg = ws.recv_text().map_err(|e| format!("WS read open: {}", e))?;
     if !open_msg.starts_with('0') {
@@ -650,7 +675,8 @@ fn dashboard_ws_loop(dashboard_user_id: &str, link_attempts: &mut LinkAttempts) 
         "mac_address": mac,
         "wol_enabled": wol_enabled,
         "two_fa": !Config2::load().get_option("2fa").is_empty(),
-        "access_lock_capable": false
+        "access_lock_capable": false,
+        "set_password": true
     });
 
     std::thread::sleep(Duration::from_millis(500));
@@ -669,6 +695,11 @@ fn dashboard_ws_loop(dashboard_user_id: &str, link_attempts: &mut LinkAttempts) 
     loop {
         if LINK_GENERATION.load(Ordering::SeqCst) != link_generation {
             config::write_log("[dashboard] Dashboard link changed, reconnecting");
+            break;
+        }
+
+        if crate::power::is_suspended() {
+            say_goodbye(&mut ws);
             break;
         }
 
@@ -745,6 +776,21 @@ fn dashboard_ws_loop(dashboard_user_id: &str, link_attempts: &mut LinkAttempts) 
     Ok(())
 }
 
+fn say_goodbye(ws: &mut WssClient) {
+    if let Err(e) = ws.send_goodbye() {
+        config::write_log(&format!("[dashboard] Could not say goodbye before sleep: {}", e));
+        return;
+    }
+    let _ = ws.set_read_timeout(Some(GOODBYE_REPLY_WAIT));
+    let started = Instant::now();
+    while started.elapsed() < GOODBYE_REPLY_WAIT {
+        if ws.recv_text().is_err() {
+            break;
+        }
+    }
+    config::write_log(&format!("[dashboard] Said goodbye before sleep in {} ms", started.elapsed().as_millis()));
+}
+
 #[derive(Default)]
 struct LinkAttempts {
     code: String,
@@ -795,6 +841,9 @@ pub fn start() {
     let mut waiting_logged = false;
 
     loop {
+        if crate::power::wait_until_awake() {
+            reconnect_delay = RECONNECT_DELAY_BASE_SECS;
+        }
         link_attempts.try_pending_code();
 
         let dashboard_user_id = get_dashboard_user_id();
@@ -820,6 +869,11 @@ pub fn start() {
         }
 
         if !is_linked() {
+            continue;
+        }
+
+        if crate::power::wait_until_awake() {
+            reconnect_delay = RECONNECT_DELAY_BASE_SECS;
             continue;
         }
 

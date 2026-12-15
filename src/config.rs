@@ -354,6 +354,13 @@ impl Config {
     pub fn get_salt(&self) -> &str {
         &self.salt
     }
+
+    pub fn set_permanent_password(password: &str) -> bool {
+        let mut cfg = Config::load();
+        cfg.permanent_password = password.to_string();
+        cfg.save();
+        Config::load().permanent_password == password
+    }
 }
 
 impl Config2 {

@@ -7,6 +7,8 @@ use rustls::{ClientConnection, StreamOwned};
 use rustls::pki_types::ServerName;
 
 const WSS_FRAME_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const GOODBYE_SEND_TIMEOUT: Duration = Duration::from_millis(300);
+const CLOSE_GOING_AWAY: u16 = 1001;
 
 pub struct WsClient {
     stream: TcpStream,
@@ -50,6 +52,10 @@ fn read_upgrade_response<S: Read>(stream: &mut S) -> std::io::Result<Vec<u8>> {
 }
 
 impl WssClient {
+    pub fn socket(&self) -> std::io::Result<TcpStream> {
+        self.stream.sock.try_clone()
+    }
+
     pub fn connect(host: &str, port: u16, path: &str) -> std::io::Result<Self> {
         let server_name: ServerName<'static> = ServerName::try_from(host.to_owned())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid hostname"))?;
@@ -143,6 +149,19 @@ impl WssClient {
         self.stream.sock.set_read_timeout(timeout)
     }
 
+    pub fn send_goodbye(&mut self) -> std::io::Result<()> {
+        self.stream.sock.set_write_timeout(Some(GOODBYE_SEND_TIMEOUT))?;
+        let mask = generate_mask();
+        let code = CLOSE_GOING_AWAY.to_be_bytes();
+        let mut frame = vec![0x88, 0x80 | code.len() as u8];
+        frame.extend_from_slice(&mask);
+        for (i, &b) in code.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.stream.write_all(&frame)?;
+        self.stream.flush()
+    }
+
     fn send_pong(&mut self, payload: &[u8]) -> std::io::Result<()> {
         let mask = generate_mask();
         let mut frame = Vec::new();
@@ -213,6 +232,10 @@ impl WssClient {
 }
 
 impl WsClient {
+    pub fn socket(&self) -> std::io::Result<TcpStream> {
+        self.stream.try_clone()
+    }
+
 
     pub fn connect(host: &str, port: u16, path: &str) -> std::io::Result<Self> {
         let mut stream = crate::tls_client::connect_tcp_timeout(host, port, std::time::Duration::from_secs(30))

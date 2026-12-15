@@ -1181,7 +1181,6 @@ self.ready = function() {
             </div>
         </div>
         <div id="install-trigger" style="display:none"></div>
-        <div id="search-flag" style="display:none"></div>
         <div id="install-state" style="display:none"></div>
         <div class="main-content">
             <div class="cards-row">
@@ -2439,13 +2438,16 @@ self.ready = function() {
         }; } catch(e) { dbg("FAIL: ctx-relay: " + e); }
         try { $(#ctx-set-mac).onClick = function() {
             if (!ctx_peer_id) { hideCtxMenu(); return; }
-            dialog_peer_id = ctx_peer_id;
             hideCtxMenu();
+            openMacDialog(ctx_peer_id);
+        }; } catch(e) { dbg("FAIL: ctx-set-mac: " + e); }
+        function openMacDialog(peer_id) {
+            dialog_peer_id = peer_id;
             $(#mac-input).value = "";
             $(#mac-error).text = "";
             $(#mac-overlay).style#display = "block";
             $(#mac-input).state.focus = true;
-        }; } catch(e) { dbg("FAIL: ctx-set-mac: " + e); }
+        }
         try { $(#ctx-rename).onClick = function() {
             if (!ctx_peer_id) { hideCtxMenu(); return; }
             dialog_peer_id = ctx_peer_id;

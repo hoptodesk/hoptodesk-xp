@@ -424,5 +424,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Your local IP address - share this for direct LAN connections", "Your local IP address - share this for direct LAN connections"),
         ("{} is inviting this computer to join their dashboard.", "{} is inviting this computer to join their dashboard."),
         ("xp_service_unsupported_tip", "This edition cannot run as a service on this version of Windows, so remote sessions show a black screen and cannot use the mouse or keyboard. Install the standard HopToDesk app for Windows 7 and later.\n\nOpen the download page?"),
+        ("Your dashboard has reached its device limit. Upgrade your plan to add more devices. On the free plan, you can try Pro free for 7 days with one click.", "Your dashboard has reached its device limit. Upgrade your plan to add more devices. On the free plan, you can try Pro free for 7 days with one click."),
     ].iter().cloned().collect();
 }

@@ -212,15 +212,16 @@ pub fn translate_locale(name: String, lang: &str) -> String {
         "hr" => hr::T.deref(),
         _ => en::T.deref(),
     };
-    if let Some(v) = m.get(&name as &str) {
-        if v.is_empty() {
+    match m.get(&name as &str) {
+        Some(v) if !v.is_empty() => return v.to_string(),
+        _ => {
             if lang != "en" {
                 if let Some(v) = en::T.get(&name as &str) {
-                    return v.to_string();
+                    if !v.is_empty() {
+                        return v.to_string();
+                    }
                 }
             }
-        } else {
-            return v.to_string();
         }
     }
     name

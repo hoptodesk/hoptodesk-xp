@@ -926,5 +926,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Verification timed out. Please try again.", "A verificação expirou. Tente novamente."),
         ("Failed to generate 2FA secret. Please try again.", "Não foi possível gerar a chave 2FA. Tente novamente."),
         ("xp_service_unsupported_tip", "Esta edição não pode ser executada como serviço nesta versão do Windows, por isso as sessões remotas mostram um ecrã preto e não podem usar o rato nem o teclado. Instale a aplicação HopToDesk padrão para Windows 7 e posterior.\n\nAbrir a página de transferência?"),
+        ("Your dashboard has reached its device limit. Upgrade your plan to add more devices. On the free plan, you can try Pro free for 7 days with one click.", "Your dashboard has reached its device limit. Upgrade your plan to add more devices. On the free plan, you can try Pro free for 7 days with one click."),
     ].iter().cloned().collect();
 }

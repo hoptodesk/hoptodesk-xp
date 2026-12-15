@@ -47,6 +47,7 @@ pub struct Engine {
     pub element_handlers: Vec<(NodeKey, String, Option<String>, SV)>,
     // Active tooltip: (text, x, y) in logical px, painted as a top-layer overlay.
     pub tooltip: Option<(String, f32, f32)>,
+    pub tooltip_box: Option<(f32, f32, f32, f32)>,
     // A right-click-opened <menu.context> currently shown as a fixed overlay.
     pub active_context_menu: Option<NodeKey>,
     // An open native <select> dropdown: (owning select, synthesized popup node).
@@ -129,6 +130,7 @@ impl Engine {
             element_objects: HashMap::new(),
             element_handlers: Vec::new(),
             tooltip: None,
+            tooltip_box: None,
             active_context_menu: None,
             open_select: None,
             edit_menu: None,
@@ -3676,6 +3678,10 @@ pub fn note_dom_mutation() {
     DOM_MUTATED.with(|c| c.set(true));
 }
 
+pub fn dom_mutation_pending() -> bool {
+    DOM_MUTATED.with(|c| c.get())
+}
+
 pub fn take_dom_mutation() -> bool {
     DOM_MUTATED.with(|c| c.replace(false))
 }
@@ -4956,7 +4962,16 @@ pub fn set_selection(engine: &EngineRef, key: NodeKey, start: usize, end: usize)
     }
 }
 
+fn focused_input_is_password(e: &Engine) -> bool {
+    focused_input(e)
+        .and_then(|k| e.doc.arena.get(k))
+        .map_or(false, |n| n.attr("type") == Some("password"))
+}
+
 pub fn selected_text(e: &Engine) -> Option<String> {
+    if focused_input_is_password(e) {
+        return None;
+    }
     let (_, value, _, sel) = edit_ctx(e)?;
     let (s, en) = sel?;
     Some(

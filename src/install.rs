@@ -13,8 +13,9 @@ use winapi::shared::winerror::NO_ERROR;
 use winapi::um::winnt::{LPCWSTR, LPWSTR, SERVICE_WIN32_OWN_PROCESS};
 use winapi::um::winsvc::{
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
-    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_INTERROGATE,
-    SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
+    SERVICE_ACCEPT_POWEREVENT, SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP,
+    SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_POWEREVENT, SERVICE_CONTROL_SHUTDOWN,
+    SERVICE_CONTROL_STOP, SERVICE_RUNNING, SERVICE_START_PENDING,
     SERVICE_STATUS, SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING,
     SERVICE_TABLE_ENTRYW,
 };
@@ -195,7 +196,7 @@ fn run_cmd(label: &str, program: &str, args: &[&str]) -> Result<(), String> {
 fn write_uninstall_registry(install_path: &Path, uninstaller_exe: &Path) -> Result<(), String> {
     let install_path_str = install_path.to_string_lossy().replace('/', "\\");
     let uninstaller_str = uninstaller_exe.to_string_lossy().replace('/', "\\");
-    let uninstall_cmd = format!("\"{}\" --uninstall", uninstaller_str);
+    let uninstall_cmd = format!("\"{}\" --uninstall-ui", uninstaller_str);
     let display_icon = format!(
         "\"{}\\{}\"",
         install_path_str.trim_end_matches('\\'),
@@ -283,6 +284,17 @@ fn all_users_programs_dir() -> PathBuf {
         .join("Programs")
 }
 
+fn refresh_uninstall_shortcut(uninstaller_exe: &Path) {
+    let uninst_shortcut = all_users_programs_dir()
+        .join(APP_NAME)
+        .join(format!("Uninstall {}.lnk", APP_NAME));
+    if uninst_shortcut.exists() {
+        if let Err(e) = create_shortcut(uninstaller_exe, &uninst_shortcut, Some("--uninstall-ui")) {
+            crate::config::write_log(&format!("[install] uninstall shortcut not refreshed: {}", e));
+        }
+    }
+}
+
 fn create_start_menu_shortcuts(install_path: &Path, uninstaller_exe: &Path) -> Result<(), String> {
     let programs = all_users_programs_dir();
     let app_dir = programs.join(APP_NAME);
@@ -294,7 +306,7 @@ fn create_start_menu_shortcuts(install_path: &Path, uninstaller_exe: &Path) -> R
     create_shortcut(&exe_target, &app_shortcut, None)?;
 
     let uninst_shortcut = app_dir.join(format!("Uninstall {}.lnk", APP_NAME));
-    create_shortcut(uninstaller_exe, &uninst_shortcut, Some("--uninstall"))?;
+    create_shortcut(uninstaller_exe, &uninst_shortcut, Some("--uninstall-ui"))?;
 
     Ok(())
 }
@@ -597,6 +609,18 @@ fn update_installed_copy(current_exe: &Path, install_path: &Path) -> Result<(), 
         return Err(e);
     }
 
+    if let Err(e) = write_uninstall_registry(install_path, &dest_exe) {
+        crate::config::write_log(&format!("[install] uninstall entry not refreshed: {}", e));
+    }
+    refresh_uninstall_shortcut(&dest_exe);
+    if let Err(e) = run_cmd(
+        "sc-failure",
+        "sc",
+        &["failure", SERVICE_NAME, "reset=", "86400", "actions=", "restart/5000/restart/5000/restart/60000"],
+    ) {
+        crate::config::write_log(&format!("[install] Service restart rule not set: {}", e));
+    }
+
     let runtime = crate::cm::cm_temp_dir();
     crate::config::write_log(&format!("[install] runtime dir: {}", runtime.display()));
     crate::cm::cleanup_runtime_dir();
@@ -641,6 +665,18 @@ fn spawn_tray_for_current_user(install_path: &Path) {
         "[install] spawning tray for current user: {} --tray",
         exe.display()
     ));
+    let exe_str = exe.to_string_lossy().replace('/', "\\");
+    match crate::platform::spawn_in_console_session(&exe_str, "--tray") {
+        crate::platform::ConsoleSpawn::Started => {
+            crate::config::write_log("[install] tray started in the signed-in session");
+            return;
+        }
+        crate::platform::ConsoleSpawn::NoUser => {
+            crate::config::write_log("[install] no signed-in user, the tray starts at the next sign-in");
+            return;
+        }
+        crate::platform::ConsoleSpawn::NotSystem => {}
+    }
     let _ = silent_cmd(exe.to_string_lossy().as_ref())
         .arg("--tray")
         .stdin(Stdio::null())
@@ -823,6 +859,28 @@ pub fn install_me(args: &str, custom_path: &str) -> Result<(), String> {
                 ));
             }
         }
+        let dst_config = shared.join("config");
+        if !dst_config.exists() {
+            match std::fs::create_dir_all(&dst_config) {
+                Ok(()) => {
+                    let id = if crate::config::app_dir() == shared {
+                        crate::config::Config::load().id
+                    } else {
+                        String::new()
+                    };
+                    crate::config::write_log(&format!(
+                        "[install] Created shared config at {} (ID '{}')",
+                        dst_config.display(),
+                        id
+                    ));
+                }
+                Err(e) => crate::config::write_log(&format!(
+                    "[install] Could not create shared config {}: {}",
+                    dst_config.display(),
+                    e
+                )),
+            }
+        }
     } else {
         crate::config::write_log(
             "[install] WARNING: could not resolve a shared config dir; service may use a different ID than user-mode",
@@ -928,9 +986,10 @@ pub fn uninstall_me() -> Result<(), String> {
              cd /D C:\\\r\n\
              ping 127.0.0.1 -n 4 >nul\r\n\
              echo [taskkill] >> %LOG%\r\n\
-             taskkill /F /IM HopToDesk.exe >> %LOG% 2>&1\r\n\
+             taskkill /F /IM HopToDesk.exe /FI \"PID ne {pid}\" >> %LOG% 2>&1\r\n\
              ping 127.0.0.1 -n 3 >nul\r\n",
-            log = debug_log
+            log = debug_log,
+            pid = std::process::id()
         ));
         for (idx, t) in targets.iter().enumerate() {
             bat.push_str(&format!(
@@ -1005,12 +1064,19 @@ static mut SERVICE_STATUS_HANDLE_RAW: SERVICE_STATUS_HANDLE = std::ptr::null_mut
 
 unsafe extern "system" fn service_ctrl_handler(
     control: DWORD,
-    _event_type: DWORD,
+    event_type: DWORD,
     _event_data: *mut winapi_c_void,
     _context: *mut winapi_c_void,
 ) -> DWORD {
     match control {
+        SERVICE_CONTROL_POWEREVENT => {
+            crate::power::on_power_event(event_type as usize);
+            NO_ERROR
+        }
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            if control == SERVICE_CONTROL_SHUTDOWN {
+                crate::power::going_down("shutdown");
+            }
             SERVICE_STOP.store(true, Ordering::SeqCst);
             set_service_state(SERVICE_STOP_PENDING, 0);
             NO_ERROR
@@ -1055,7 +1121,7 @@ unsafe extern "system" fn service_main(_argc: DWORD, _argv: *mut LPWSTR) {
     crate::config::write_log("[service] entering service main");
     set_service_state(
         SERVICE_RUNNING,
-        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN,
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_POWEREVENT,
     );
 
     let stop_flag = Arc::new(AtomicBool::new(false));

@@ -207,6 +207,9 @@ fn call_tool(name: &str, args: &Value) -> Value {
         "screenshot" => tool_screenshot(),
         "get_clipboard" => tool_get_clipboard(),
         "set_clipboard" => tool_set_clipboard(args),
+        "list_files" | "list_local_files" | "read_file" | "read_local_file" if !crate::server::file_transfer_allowed() => {
+            tool_error(FILE_TRANSFER_OFF)
+        }
         "list_files" | "list_local_files" => tool_list_files(args),
         "read_file" | "read_local_file" => tool_read_file(args),
         "run_command" => tool_run_command(args),
@@ -243,6 +246,15 @@ fn tool_get_device_info() -> Value {
 }
 
 fn tool_screenshot() -> Value {
+    std::thread::spawn(|| {
+        crate::platform::with_desktop(None, screenshot_of_current_desktop)
+            .unwrap_or_else(screenshot_of_current_desktop)
+    })
+    .join()
+    .unwrap_or_else(|_| tool_error("Screenshot failed"))
+}
+
+fn screenshot_of_current_desktop() -> Value {
     #[link(name = "user32")]
     extern "system" {
         fn GetDC(hwnd: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
@@ -443,6 +455,8 @@ fn tool_set_clipboard(args: &Value) -> Value {
     }
 }
 
+const FILE_TRANSFER_OFF: &str = "File Transfer is turned off on this device (device policy or app settings)";
+
 fn tool_list_files(args: &Value) -> Value {
     let path = args["path"].as_str().unwrap_or(".");
     match std::fs::read_dir(path) {
@@ -581,6 +595,9 @@ fn tool_type_text(args: &Value) -> Value {
     let text = args["text"].as_str().unwrap_or("");
     if text.is_empty() {
         return tool_error("Text is required");
+    }
+    if text.chars().any(|c| matches!(c, '\n' | '\r' | ' ')) {
+        crate::cm::note_remote_activation();
     }
 
     #[repr(C)]

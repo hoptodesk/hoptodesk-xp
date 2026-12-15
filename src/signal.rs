@@ -142,6 +142,7 @@ fn healthcheck_after() -> u64 {
 }
 const RENDEZVOUS_TIMEOUT: u64 = 12;
 const CONNECT_TIMEOUT_MS: u64 = 18_000;
+const RETRY_AFTER_WAKE_MS: u64 = 3_000;
 
 pub struct SignalState {
     pub status: String,
@@ -250,6 +251,7 @@ pub fn run_signal_loop_ex(
             std::thread::sleep(Duration::from_millis(500));
             continue;
         }
+        crate::power::wait_until_awake();
 
         let cycle_start = Instant::now();
 
@@ -277,9 +279,13 @@ pub fn run_signal_loop_ex(
             }
         }
 
+        if crate::power::wait_until_awake() {
+            continue;
+        }
+        let min_cycle_ms = if crate::power::recently_woke() { RETRY_AFTER_WAKE_MS } else { CONNECT_TIMEOUT_MS };
         let elapsed_ms = cycle_start.elapsed().as_millis() as u64;
-        if elapsed_ms < CONNECT_TIMEOUT_MS {
-            std::thread::sleep(Duration::from_millis(CONNECT_TIMEOUT_MS - elapsed_ms));
+        if elapsed_ms < min_cycle_ms {
+            std::thread::sleep(Duration::from_millis(min_cycle_ms - elapsed_ms));
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -309,6 +315,7 @@ fn run_signal_once(
             return Err(format!("WebSocket connect failed: {}", e));
         }
     };
+    let _power_link = crate::power::track("signal", ws.socket());
 
     if let Ok(mut state) = signal_state.lock() {
         state.status = "online".to_string();

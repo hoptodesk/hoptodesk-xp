@@ -12,6 +12,7 @@ pub struct AppState {
     pub active_tab: String,
     pub search_query: String,
     pub sessions_dirty: bool,
+    pub sessions_html: Option<String>,
     pub local_config_mtime: Option<std::time::SystemTime>,
 }
 
@@ -34,6 +35,7 @@ impl AppState {
             active_tab: "recent".to_string(),
             search_query: String::new(),
             sessions_dirty: true,
+            sessions_html: None,
             local_config_mtime: None,
         }
     }

@@ -22,6 +22,7 @@ mod lang;
 mod mcp_server;
 mod network;
 mod platform;
+mod power;
 mod privacy;
 mod protocol;
 mod recording;
@@ -30,6 +31,7 @@ mod remote_handler;
 mod server;
 mod signal;
 mod terminal_service;
+mod tfa_guard;
 mod tray;
 mod turn;
 mod ui_handler;
@@ -73,6 +75,7 @@ pub fn set_window_icon(hwnd: sciter::types::HWINDOW) {
 static mut TIMER_STATE: Option<Arc<Mutex<ui_handler::AppState>>> = None;
 static mut TIMER_HWND: sciter::types::HWINDOW = std::ptr::null_mut();
 static mut TIMER_TICK: u32 = 0;
+static mut LAST_TIMER_AT: Option<std::time::Instant> = None;
 static mut LAST_DASHBOARD_ID: Option<String> = None;
 static mut INSTALL_PARENT_PID: u32 = 0;
 
@@ -98,6 +101,10 @@ fn terminate_pid(pid: u32) {
 }
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CLI_PASSWORD_MIN_CHARS: usize = 6;
+const CLI_PASSWORD_MAX_CHARS: usize = 128;
+const UI_STALL_LOG_MS: u128 = 3000;
+const UI_SLOW_TICK_LOG_MS: u128 = 500;
 
 struct MainHandler;
 
@@ -532,6 +539,12 @@ fn relocate_from_temp_if_needed() {
     }
 }
 
+const KNOWN_FIRST_ARGS: &[&str] = &[
+    "--connect", "--invite", "--cm", "--version", "--get-id", "--password", "--server", "--changeid",
+    "--import-config", "--mcp", "--ticket", "--install-ui", "--service", "--tray", "--install",
+    "--uninstall", "--uninstall-ui", "--silent-install",
+];
+
 #[cfg(target_os = "windows")]
 fn run_uninstall_with_ui() {
     let confirm = "Uninstall HopToDesk?\n\nThis will stop and remove the HopToDesk service, delete the installed files, and remove Start Menu / desktop shortcuts.\n\nAdministrator privileges are required.";
@@ -603,7 +616,7 @@ fn main() {
         relocate_from_temp_if_needed();
     }
 
-    if args.len() >= 2 && args[1].starts_with("--") {
+    if args.len() >= 2 && KNOWN_FIRST_ARGS.contains(&args[1].as_str()) {
         let name = args[1].replace("--", "");
         if !name.is_empty() {
             config::set_log_subdir(&name);
@@ -667,12 +680,14 @@ fn main() {
                 std::process::exit(0);
             }
             "--password" if args.len() >= 3 => {
-                let new_password = &args[2];
-                let mut cfg = config::Config::load();
-                cfg.password = new_password.to_string();
-                cfg.save();
-                crate::config::write_log(&format!("Password updated."));
-                std::process::exit(0);
+                let chars = args[2].chars().count();
+                if chars < CLI_PASSWORD_MIN_CHARS || chars > CLI_PASSWORD_MAX_CHARS {
+                    crate::config::write_log("Permanent password not changed: use 6 to 128 characters.");
+                    std::process::exit(2);
+                }
+                let ok = config::Config::set_permanent_password(&args[2]);
+                crate::config::write_log(if ok { "Permanent password updated." } else { "Permanent password not saved." });
+                std::process::exit(if ok { 0 } else { 1 });
             }
             "--server" => {
                 run_headless_server();
@@ -718,7 +733,7 @@ fn main() {
                 tray::start();
                 std::process::exit(0);
             }
-            "--install" => {
+            "--install" | "--silent-install" => {
                 let install_args = args.get(2).cloned().unwrap_or_default();
                 let install_path = args.get(3).cloned().unwrap_or_default();
                 match install::install_me(&install_args, &install_path) {
@@ -733,11 +748,25 @@ fn main() {
                 }
             }
             "--uninstall" => {
+                match crate::install::uninstall_me() {
+                    Ok(()) => std::process::exit(0),
+                    Err(e) => {
+                        eprintln!("Uninstall failed: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            "--uninstall-ui" => {
                 run_uninstall_with_ui();
                 std::process::exit(0);
             }
+            other if (other.starts_with('-') || other.starts_with('/')) && !KNOWN_FIRST_ARGS.contains(&other) => {
+                crate::config::write_log(&format!("[main] Unknown command line option '{}'", other));
+                eprintln!("Unknown option: {}", other);
+                std::process::exit(87);
+            }
             other => {
-                crate::config::write_log(&format!("[main] Unrecognised CLI flag '{}', falling through to UI", other));
+                crate::config::write_log(&format!("[main] Unrecognised CLI argument '{}', falling through to UI", other));
             }
         }
     }
@@ -801,6 +830,7 @@ fn run_headless_server() {
     let key_pair = cfg.key_pair.clone();
 
     crate::config::write_log(&format!("[server] Starting headless server, ID={}", my_id));
+    power::watch_window();
     crate::config::write_log(&format!("[server] Press Ctrl+C to stop"));
 
     {
@@ -901,6 +931,7 @@ fn build_ui_translations() -> String {
         "Copy your local IP to clipboard",
         "Your unique device ID - share this with others so they can connect to you",
         "Too short, at least 6 characters.", "The confirmation is not identical.",
+        "Search ID",
     ];
 
     let mut parts = Vec::new();
@@ -968,6 +999,7 @@ fn run_main_ui() {
             signal::run_signal_loop_ex(my_id, password, key_pair, signal_state, true);
         });
     }
+    power::watch_window();
     if !service_running {
 
         {
@@ -1105,6 +1137,22 @@ unsafe extern "system" fn main_timer_callback(
     _id: usize,
     _time: u32,
 ) {
+    let started = std::time::Instant::now();
+    if let Some(prev) = LAST_TIMER_AT {
+        let gap = started.duration_since(prev).as_millis();
+        if gap >= UI_STALL_LOG_MS {
+            crate::config::write_log(&format!("[UI] timer ran {} ms after the previous tick", gap));
+        }
+    }
+    main_timer_tick();
+    let took = started.elapsed().as_millis();
+    if took >= UI_SLOW_TICK_LOG_MS {
+        crate::config::write_log(&format!("[UI] timer tick took {} ms", took));
+    }
+    LAST_TIMER_AT = Some(std::time::Instant::now());
+}
+
+unsafe fn main_timer_tick() {
     if sciter::engine::host::script_busy() {
         return;
     }
@@ -1155,6 +1203,9 @@ unsafe extern "system" fn main_timer_callback(
             if s.config.password != disk_cfg.password {
                 s.config.password = disk_cfg.password.clone();
                 pw_changed = true;
+            }
+            if s.config.permanent_password != disk_cfg.permanent_password {
+                s.config.permanent_password = disk_cfg.permanent_password.clone();
             }
         }
         if pw_changed {
@@ -1308,12 +1359,14 @@ unsafe extern "system" fn main_timer_callback(
         if !pw.is_empty() {
             let _ = el.set_text("");
             if let Ok(mut s) = state.lock() {
+                let mut fresh = config::Config::load();
                 if pw == "__CLEAR__" {
-                    s.config.permanent_password.clear();
+                    fresh.permanent_password.clear();
                 } else {
-                    s.config.permanent_password = pw;
+                    fresh.permanent_password = pw;
                 }
-                s.config.save();
+                fresh.save();
+                s.config = fresh;
             }
         }
     }
@@ -1359,6 +1412,11 @@ unsafe extern "system" fn main_timer_callback(
             let mac = peer_cfg.get_option("mac_address");
             if mac.is_empty() {
                 config::write_log(&format!("[WOL] No MAC address set for peer {}", peer_id));
+                if peer_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    if let Ok(Some(body)) = root.find_first("body") {
+                        let _ = body.eval_script(&format!("try {{ openMacDialog(\"{}\"); }} catch(e) {{}}", peer_id));
+                    }
+                }
             } else {
                 send_wol_packet(&mac);
             }
@@ -1566,8 +1624,10 @@ unsafe extern "system" fn main_timer_callback(
             let _ = el.set_text("");
             let new_pw = config::generate_password();
             if let Ok(mut s) = state.lock() {
-                s.config.password = new_pw.clone();
-                s.config.save();
+                let mut fresh = config::Config::load();
+                fresh.password = new_pw.clone();
+                fresh.save();
+                s.config = fresh;
             }
             if let Ok(Some(mut pwbox)) = root.find_first("#pwbox") {
                 let _ = pwbox.set_text(&new_pw);
@@ -1611,10 +1671,9 @@ unsafe extern "system" fn main_timer_callback(
         }
     }
 
-    if let (Ok(Some(body)), Ok(Some(flag))) = (root.find_first("body"), root.find_first("#search-flag")) {
-        let _ = body.eval_script("try { $(#search-flag).text = 'q' + ($(#search-id).value || ''); } catch(e) {}");
-        let typed = flag.get_text();
-        let query = typed.strip_prefix('q').unwrap_or("").trim().replace(' ', "").to_lowercase();
+    if let Ok(Some(search_box)) = root.find_first("#search-id") {
+        let typed = search_box.get_attribute("value").unwrap_or_default();
+        let query = typed.trim().replace(' ', "").to_lowercase();
         if let Ok(mut s) = state.lock() {
             if s.search_query != query {
                 s.search_query = query;
@@ -1724,8 +1783,18 @@ unsafe extern "system" fn main_timer_callback(
         }
 
         if should_update {
-            if let Ok(Some(mut list)) = root.find_first("#sessions-list") {
-                let _ = list.set_html(items_html.as_bytes(), None);
+            let changed = match state.lock() {
+                Ok(s) if s.sessions_html.as_deref() == Some(items_html.as_str()) => false,
+                Ok(mut s) => {
+                    s.sessions_html = Some(items_html.clone());
+                    true
+                }
+                Err(_) => true,
+            };
+            if changed {
+                if let Ok(Some(mut list)) = root.find_first("#sessions-list") {
+                    let _ = list.set_html(items_html.as_bytes(), None);
+                }
             }
         }
     }

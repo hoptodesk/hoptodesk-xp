@@ -609,6 +609,172 @@ pub fn get_cursor_pos() -> Option<(i32, i32)> {
     }
 }
 
+pub fn console_user_profile_dir() -> Option<String> {
+    use winapi::shared::ntdef::HANDLE;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WTSGetActiveConsoleSessionId() -> DWORD;
+    }
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session_id: DWORD, token: *mut HANDLE) -> BOOL;
+    }
+    #[link(name = "userenv")]
+    extern "system" {
+        fn GetUserProfileDirectoryW(token: HANDLE, dir: *mut u16, size: *mut DWORD) -> BOOL;
+    }
+    unsafe {
+        let session = WTSGetActiveConsoleSessionId();
+        if session == 0xFFFF_FFFF {
+            return None;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        if WTSQueryUserToken(session, &mut token) == FALSE || token.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 520];
+        let mut size = buf.len() as DWORD;
+        let ok = GetUserProfileDirectoryW(token, buf.as_mut_ptr(), &mut size) != FALSE;
+        winapi::um::handleapi::CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
+pub fn with_desktop<T>(name: Option<&str>, f: impl FnOnce() -> T) -> Option<T> {
+    use winapi::um::processthreadsapi::GetCurrentThreadId;
+    use winapi::um::winuser::{GetThreadDesktop, OpenDesktopW};
+    unsafe {
+        let hdesk = match name {
+            Some(name) => {
+                let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+                OpenDesktopW(wide.as_ptr(), 0, FALSE, GENERIC_ALL) as *mut std::ffi::c_void
+            }
+            None => OpenInputDesktop(0, FALSE, GENERIC_ALL),
+        };
+        if hdesk.is_null() {
+            return None;
+        }
+        let original = GetThreadDesktop(GetCurrentThreadId()) as *mut std::ffi::c_void;
+        let result = if SetThreadDesktop(hdesk) != FALSE {
+            let out = f();
+            if !original.is_null() {
+                SetThreadDesktop(original);
+            }
+            Some(out)
+        } else {
+            None
+        };
+        CloseDesktop(hdesk);
+        result
+    }
+}
+
+pub enum ConsoleSpawn {
+    Started,
+    NotSystem,
+    NoUser,
+}
+
+pub fn spawn_in_console_session(exe: &str, args: &str) -> ConsoleSpawn {
+    use winapi::shared::ntdef::HANDLE;
+    use winapi::um::errhandlingapi::GetLastError;
+    use winapi::um::handleapi::CloseHandle;
+    use winapi::um::processthreadsapi::{CreateProcessAsUserW, PROCESS_INFORMATION, STARTUPINFOW};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WTSGetActiveConsoleSessionId() -> DWORD;
+    }
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session_id: DWORD, token: *mut HANDLE) -> BOOL;
+    }
+    #[link(name = "userenv")]
+    extern "system" {
+        fn CreateEnvironmentBlock(env: *mut *mut std::ffi::c_void, token: HANDLE, inherit: BOOL) -> BOOL;
+        fn DestroyEnvironmentBlock(env: *mut std::ffi::c_void) -> BOOL;
+    }
+    const ERROR_PRIVILEGE_NOT_HELD: DWORD = 1314;
+    const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
+    unsafe {
+        let session = WTSGetActiveConsoleSessionId();
+        if session == 0xFFFF_FFFF {
+            return ConsoleSpawn::NoUser;
+        }
+        let mut token: HANDLE = std::ptr::null_mut();
+        if WTSQueryUserToken(session, &mut token) == FALSE || token.is_null() {
+            return if GetLastError() == ERROR_PRIVILEGE_NOT_HELD {
+                ConsoleSpawn::NotSystem
+            } else {
+                ConsoleSpawn::NoUser
+            };
+        }
+        let mut cmd: Vec<u16> = format!("\"{}\" {}", exe, args)
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut desktop: Vec<u16> = "winsta0\\default".encode_utf16().chain(std::iter::once(0)).collect();
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = size_of::<STARTUPINFOW>() as DWORD;
+        si.lpDesktop = desktop.as_mut_ptr();
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let mut env: *mut std::ffi::c_void = std::ptr::null_mut();
+        if CreateEnvironmentBlock(&mut env, token, FALSE) == FALSE {
+            env = std::ptr::null_mut();
+        }
+        let ok = CreateProcessAsUserW(
+            token,
+            std::ptr::null(),
+            cmd.as_mut_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            FALSE,
+            CREATE_UNICODE_ENVIRONMENT,
+            env as _,
+            std::ptr::null(),
+            &mut si,
+            &mut pi,
+        ) != FALSE;
+        if !env.is_null() {
+            DestroyEnvironmentBlock(env);
+        }
+        CloseHandle(token);
+        if ok {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            ConsoleSpawn::Started
+        } else {
+            ConsoleSpawn::NoUser
+        }
+    }
+}
+
+pub fn send_ctrl_alt_del() -> bool {
+    use winapi::um::winuser::{FindWindowW, PostMessageW, MOD_ALT, MOD_CONTROL, VK_DELETE, WM_HOTKEY};
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    std::thread::spawn(|| {
+        with_desktop(Some("Winlogon"), || unsafe {
+            let hwnd = FindWindowW(wide("SAS window class").as_ptr(), wide("SAS window").as_ptr());
+            if hwnd.is_null() {
+                return false;
+            }
+            let lparam = ((VK_DELETE as isize) << 16) | (MOD_ALT | MOD_CONTROL) as isize;
+            PostMessageW(hwnd, WM_HOTKEY, 0, lparam) != FALSE
+        })
+        .unwrap_or(false)
+    })
+    .join()
+    .unwrap_or(false)
+}
+
 pub fn lock_screen() {
     extern "system" {
         fn LockWorkStation() -> BOOL;

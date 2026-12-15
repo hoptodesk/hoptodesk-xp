@@ -309,6 +309,7 @@ pub fn run_session_public(
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
 
     let mut lr: message_proto::LoginRequest;
+    let mut switched_sides = false;
     let login_deadline = Instant::now() + Duration::from_secs(120);
     let mut login_attempt = 0;
     let mut approval_cm_session: Option<String> = None;
@@ -369,6 +370,7 @@ pub fn run_session_public(
                 if cm::take_switch_sides(&ssr.uuid, &switch_lr.my_id) {
                     crate::config::write_log(&format!("[server] Switch Sides accepted for {}", switch_lr.my_id));
                     lr = switch_lr;
+                    switched_sides = true;
                     break;
                 }
                 crate::config::write_log(&format!("[server] Switch Sides refused for {}: unknown or expired request", switch_lr.my_id));
@@ -437,6 +439,9 @@ pub fn run_session_public(
             let session_id = generate_random_string(8);
             approval_cm_session = Some(session_id.clone());
             cm::write_cm_info(&session_id, &lr.my_id, &lr.my_name, &lr.my_platform);
+            if switched_sides {
+                cm::mark_switched_sides(&session_id);
+            }
             cm::spawn_cm_process(&session_id);
 
             stream.set_read_timeout(Some(Duration::from_millis(200))).ok();
@@ -602,7 +607,19 @@ pub fn run_session_public(
             match &msg.union {
                 Some(message_proto::message::Union::Auth2fa(tfa)) => {
                     tfa_attempts += 1;
-                    if crate::auth_2fa::verify_code(&totp_secret, &tfa.code) {
+                    let verdict = crate::tfa_guard::check_code(|| crate::auth_2fa::verify_code(&totp_secret, &tfa.code));
+                    if verdict == crate::tfa_guard::TfaVerdict::DeviceLocked {
+                        crate::config::write_log("[server] 2FA closed: too many wrong 2FA codes on this device");
+                        let mut resp_err = message_proto::LoginResponse::new();
+                        resp_err.union = Some(message_proto::login_response::Union::Error(
+                            crate::tfa_guard::DEVICE_LOCKED_MSG.to_string(),
+                        ));
+                        let mut msg_err = message_proto::Message::new();
+                        msg_err.set_login_response(resp_err);
+                        let _ = stream.send_msg(&msg_err.write_to_bytes().map_err(io_err)?);
+                        return Ok(());
+                    }
+                    if verdict == crate::tfa_guard::TfaVerdict::Right {
                         crate::config::write_log("[server] 2FA code verified");
                         tfa_verified = true;
                         break;
@@ -1011,7 +1028,7 @@ fn run_video_input_loop(
     let mut screen_height = d.height;
     let mut display_x = d.x;
     let mut display_y = d.y;
-    let mut primary_size = capture::primary_screen_size();
+    let mut primary_size = if d.x == 0 && d.y == 0 { (d.width, d.height) } else { capture::primary_screen_size() };
     let mut last_screen_check = Instant::now();
     let mut failed_restart_size = None;
     let mut last_cursor_handle: usize = 0;
@@ -1317,7 +1334,7 @@ fn run_video_input_loop(
                         }
                         Err(e) => {
                             crate::config::write_log(&format!("[server] LinkDashboard link_device failed: {}", e));
-                            link_dashboard_response_msg(false, "link_failed")
+                            link_dashboard_response_msg(false, if e.contains("\"device_limit\"") { "device_limit" } else { "link_failed" })
                         }
                     }
                 };
@@ -1705,6 +1722,15 @@ fn handle_mouse_event(me: &message_proto::MouseEvent, _screen_w: i32, _screen_h:
 }
 
 fn handle_key_event(ke: &message_proto::KeyEvent) {
+    if let Some(message_proto::key_event::Union::ControlKey(ck)) = &ke.union {
+        if ck.enum_value_or_default() == message_proto::ControlKey::CtrlAltDel {
+            if ke.down || ke.press {
+                let sent = platform::send_ctrl_alt_del();
+                crate::config::write_log(&format!("[server] Ctrl+Alt+Del sent={}", sent));
+            }
+            return;
+        }
+    }
     let down = ke.down;
     let mode = ke.mode.enum_value_or(message_proto::KeyboardMode::Legacy);
 
@@ -2182,7 +2208,7 @@ fn run_port_forward_loop(
     Ok(())
 }
 
-fn file_transfer_allowed() -> bool {
+pub fn file_transfer_allowed() -> bool {
     crate::config::Config2::load().get_option("enable-file-transfer") != "N"
 }
 
@@ -2257,7 +2283,7 @@ fn run_file_transfer_loop(
                 if !delayed_dir_sent && timeout_count >= 5 {
                     delayed_dir_sent = true;
 
-                    let home = crate::file_transfer::get_home_dir();
+                    let home = crate::file_transfer::host_home_dir();
                     let fd = if !home.is_empty() && std::path::Path::new(&home).is_dir() {
                         file_transfer::read_dir_to_proto(&home, false)
                             .unwrap_or_else(|_| file_transfer::get_drives())
@@ -2500,8 +2526,14 @@ fn handle_file_action(
         Some(message_proto::file_action::Union::ReadDir(rd)) => {
             crate::config::write_log(&format!("[server/ft] ReadDir request: path='{}', hidden={}", rd.path, rd.include_hidden));
             *show_hidden = rd.include_hidden;
-            let path = if rd.path.is_empty() { "" } else { &rd.path };
-            let fd = if path.is_empty() {
+            let home;
+            let path = if rd.path.is_empty() {
+                home = file_transfer::host_home_dir();
+                home.as_str()
+            } else {
+                rd.path.as_str()
+            };
+            let fd = if path.is_empty() || path == "/" {
                 file_transfer::get_drives()
             } else {
                 file_transfer::read_dir_to_proto(path, rd.include_hidden)
@@ -2629,8 +2661,23 @@ fn handle_file_action(
             crate::config::write_log(&format!("[server/ft] SendConfirm: id={} file_num={} accepted={}", confirm.id, confirm.file_num, accepted));
         }
         Some(message_proto::file_action::Union::Create(create)) => {
-            if let Err(e) = std::fs::create_dir_all(&create.path) {
-                crate::config::write_log(&format!("[server/ft] Create dir error: {}", e));
+            let mut fr = message_proto::FileResponse::new();
+            match std::fs::create_dir_all(&create.path) {
+                Ok(_) => {
+                    let mut done = message_proto::FileTransferDone::new();
+                    done.id = create.id;
+                    fr.set_done(done);
+                }
+                Err(e) => {
+                    crate::config::write_log(&format!("[server/ft] Create dir error: {}", e));
+                    let mut err = message_proto::FileTransferError::new();
+                    err.id = create.id;
+                    err.error = e.to_string();
+                    fr.set_error(err);
+                }
+            }
+            if create.id != 0 {
+                send_file_response(stream, fr)?;
             }
         }
         Some(message_proto::file_action::Union::RemoveDir(rd)) => {

@@ -907,5 +907,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Verification timed out. Please try again.", ""),
         ("Failed to generate 2FA secret. Please try again.", ""),
         ("xp_service_unsupported_tip", ""),
+        ("Your dashboard has reached its device limit. Upgrade your plan to add more devices. On the free plan, you can try Pro free for 7 days with one click.", "Your dashboard has reached its device limit. Upgrade your plan to add more devices. On the free plan, you can try Pro free for 7 days with one click."),
     ].iter().cloned().collect();
 }

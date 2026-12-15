@@ -644,6 +644,7 @@ unsafe extern "system" fn remote_timer_callback(
                     "timeout" => "No response from the remote, request timed out.",
                     "not_supported" | "unsupported_platform" => "This remote platform isn't supported for dashboard enrollment yet.",
                     "already_linked" => "This device is already linked to your dashboard.",
+                    "device_limit" => "Your dashboard has reached its device limit. Upgrade your plan to add more devices. On the free plan, you can try Pro free for 7 days with one click.",
                     _ => "Request declined",
                 };
                 crate::lang::translate(key.to_string())

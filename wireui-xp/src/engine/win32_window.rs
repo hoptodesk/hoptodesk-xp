@@ -52,6 +52,10 @@ struct WinState {
     last_input: Instant,
     caret_solid: bool,
     caret_blink_phase: i64,
+    painted: Option<(u32, u32, u64)>,
+    painted_styles: Option<Rc<HashMap<NodeKey, super::style::Computed>>>,
+    painted_pseudo: Option<Rc<HashMap<NodeKey, Vec<super::style::PseudoBox>>>>,
+    painted_tooltip: Option<(String, f32, f32)>,
 }
 
 thread_local! {
@@ -62,6 +66,8 @@ thread_local! {
 
 thread_local! {
     static PENDING_HWND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FULL_REPAINT: RefCell<std::collections::HashSet<usize>> = RefCell::new(std::collections::HashSet::new());
+    static AREA_REPAINT: RefCell<HashMap<usize, Vec<(f32, f32, f32, f32)>>> = RefCell::new(HashMap::new());
     static PENDING_HIGH_SURROGATE: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
 }
 
@@ -222,6 +228,10 @@ fn build_main_scene(
         let layout = super::layout::layout_document(&e.doc, &styles, ts, (vw, vh), scale);
         *cache = Some((epoch, dev_w, dev_h, layout));
     }
+    let layout_rects = cache.as_ref().unwrap().3.rects.clone();
+    drop(e);
+    host::update_layout_rects(engine, &layout_rects);
+    let e = engine.borrow();
     let layout = &cache.as_ref().unwrap().3;
     let pseudo = pseudo_rc.as_ref();
     let mut scene = super::paint::paint_document_overlaid(
@@ -235,16 +245,14 @@ fn build_main_scene(
         e.caret_solid,
         &e.content_overlays,
     );
-    let layout_rects = layout.rects.clone();
     let cursors: std::collections::HashMap<NodeKey, super::style::Cursor> =
         styles.iter().map(|(k, s)| (*k, s.cursor)).collect();
     let tooltip = e.tooltip.clone();
     drop(e);
-    if let Some((text, tx, ty)) = tooltip {
-        super::paint::paint_tooltip(&mut scene, ts, &text, tx, ty, (vw, vh), scale);
-    }
+    let tooltip_box = tooltip
+        .map(|(text, tx, ty)| super::paint::paint_tooltip(&mut scene, ts, &text, tx, ty, (vw, vh), scale));
+    engine.borrow_mut().tooltip_box = tooltip_box;
     let (screen, order) = host::compute_screen_geometry(engine, &layout_rects, &styles);
-    host::update_layout_rects(engine, &layout_rects);
     {
         let mut em = engine.borrow_mut();
         em.screen_rects = screen;
@@ -282,27 +290,177 @@ fn client_size(hwnd: HWND) -> (u32, u32) {
     }
 }
 
-fn rasterize_into(st: &mut WinState, engine: &EngineRef, w: u32, h: u32) {
+fn build_scene(st: &mut WinState, engine: &EngineRef, w: u32, h: u32) -> super::paint_backend::PaintScene {
     let scene = build_main_scene(w, h, engine, &mut st.ts, &mut st.layout_cache, 1.0);
     if let Some((_, _, _, layout)) = st.layout_cache.as_ref() {
         st.last_rects = layout.rects.clone();
     }
+    scene
+}
+
+fn rgba_to_bgra(px: &[u8]) -> u32 {
+    0xFF00_0000u32 | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32)
+}
+
+fn rasterize_full(st: &mut WinState, scene: &super::paint_backend::PaintScene, w: u32, h: u32) {
     let Some(list) = scene.as_cpu() else { return };
     let pm = super::cpu_raster::rasterize(list, w, h);
-    let rgba = pm.data();
     st.bgra.clear();
     st.bgra.reserve((w * h) as usize);
-    for px in rgba.chunks_exact(4) {
-        st.bgra.push(
-            0xFF00_0000u32 | ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32),
-        );
+    st.bgra.extend(pm.data().chunks_exact(4).map(rgba_to_bgra));
+}
+
+const REPAINT_AREA_MARGIN: f32 = 8.0;
+
+fn repaint(hwnd: HWND, st: &mut WinState, engine: &EngineRef, w: u32, h: u32) {
+    let full = FULL_REPAINT.with(|f| f.borrow_mut().remove(&(hwnd as usize)));
+    let mut areas = AREA_REPAINT.with(|a| a.borrow_mut().remove(&(hwnd as usize))).unwrap_or_default();
+    let epoch = super::dom::layout_epoch();
+    let reusable = !full
+        && st.painted == Some((w, h, epoch))
+        && st.bgra.len() == (w * h) as usize
+        && !host::dom_mutation_pending();
+    let tooltip = engine.borrow().tooltip.clone();
+    if reusable {
+        match changed_style_areas(st, engine) {
+            Some(changed) => areas.extend(changed),
+            None => areas.push((0.0, 0.0, w as f32, h as f32)),
+        }
+        let tooltip_moved = tooltip != st.painted_tooltip;
+        if areas.is_empty() && !tooltip_moved {
+            return;
+        }
+        let old_tooltip_box = engine.borrow().tooltip_box;
+        let scene = build_scene(st, engine, w, h);
+        if tooltip_moved {
+            areas.extend(old_tooltip_box);
+            areas.extend(engine.borrow().tooltip_box);
+        }
+        let regions = merge_regions(&areas, w, h);
+        let covered: u64 = regions.iter().map(|r| r.2 as u64 * r.3 as u64).sum();
+        if covered * 2 <= (w * h) as u64 {
+            if let Some(list) = scene.as_cpu() {
+                rasterize_regions(st, list, w, h, &regions);
+                st.painted_tooltip = tooltip;
+                return;
+            }
+        }
+        finish_full_paint(st, engine, &scene, w, h, epoch, tooltip);
+        return;
+    }
+    let scene = build_scene(st, engine, w, h);
+    finish_full_paint(st, engine, &scene, w, h, epoch, tooltip);
+}
+
+fn finish_full_paint(
+    st: &mut WinState,
+    engine: &EngineRef,
+    scene: &super::paint_backend::PaintScene,
+    w: u32,
+    h: u32,
+    epoch: u64,
+    tooltip: Option<(String, f32, f32)>,
+) {
+    rasterize_full(st, scene, w, h);
+    st.painted = Some((w, h, epoch));
+    st.painted_tooltip = tooltip;
+    let styles = host::cached_computed_styles(engine);
+    st.painted_pseudo = Some(host::cached_pseudo_boxes(engine, &styles));
+    st.painted_styles = Some(styles);
+}
+
+fn changed_style_areas(st: &mut WinState, engine: &EngineRef) -> Option<Vec<(f32, f32, f32, f32)>> {
+    let styles = host::cached_computed_styles(engine);
+    let before = st.painted_styles.clone()?;
+    if Rc::ptr_eq(&styles, &before) {
+        return Some(Vec::new());
+    }
+    let pseudo = host::cached_pseudo_boxes(engine, &styles);
+    if styles.len() != before.len() || st.painted_pseudo.as_deref() != Some(&*pseudo) {
+        return None;
+    }
+    let e = engine.borrow();
+    let mut areas = Vec::new();
+    for (key, style) in styles.iter() {
+        match before.get(key) {
+            Some(old) if old == style => {}
+            Some(old) => {
+                if !old.transform.is_empty() || !style.transform.is_empty() {
+                    return None;
+                }
+                if let Some(&(x, y, rw, rh)) = e.screen_rects.get(key) {
+                    let grow = paint_reach(old).max(paint_reach(style));
+                    areas.push((x - grow, y - grow, rw + 2.0 * grow, rh + 2.0 * grow));
+                }
+            }
+            None => return None,
+        }
+    }
+    drop(e);
+    st.painted_styles = Some(styles);
+    st.painted_pseudo = Some(pseudo);
+    Some(areas)
+}
+
+fn paint_reach(style: &super::style::Computed) -> f32 {
+    let shadow = style
+        .box_shadow
+        .as_ref()
+        .map_or(0.0, |b| b.blur * 2.0 + b.dx.abs().max(b.dy.abs()));
+    shadow + style.outline_width
+}
+
+fn merge_regions(areas: &[(f32, f32, f32, f32)], w: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
+    let mut boxes: Vec<(u32, u32, u32, u32)> = areas
+        .iter()
+        .filter_map(|&(x, y, aw, ah)| {
+            let x0 = ((x - REPAINT_AREA_MARGIN).floor().max(0.0) as u32).min(w);
+            let y0 = ((y - REPAINT_AREA_MARGIN).floor().max(0.0) as u32).min(h);
+            let x1 = ((x + aw + REPAINT_AREA_MARGIN).ceil().max(0.0) as u32).min(w);
+            let y1 = ((y + ah + REPAINT_AREA_MARGIN).ceil().max(0.0) as u32).min(h);
+            (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+        })
+        .collect();
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                let (a, b) = (boxes[i], boxes[j]);
+                if a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3 {
+                    boxes[i] = (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3));
+                    boxes.swap_remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    boxes.into_iter().map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0)).collect()
+}
+
+fn rasterize_regions(
+    st: &mut WinState,
+    list: &super::paint_backend::DisplayList,
+    w: u32,
+    h: u32,
+    regions: &[(u32, u32, u32, u32)],
+) {
+    for &(x0, y0, rw, rh) in regions {
+        let pm = super::cpu_raster::rasterize_part(list, x0, y0, rw, rh, w, h);
+        for (row, line) in pm.data().chunks_exact(rw as usize * 4).enumerate() {
+            let start = (y0 as usize + row) * w as usize + x0 as usize;
+            for (dst, px) in st.bgra[start..start + rw as usize].iter_mut().zip(line.chunks_exact(4)) {
+                *dst = rgba_to_bgra(px);
+            }
+        }
     }
 }
 
 fn paint_now(hwnd: HWND, st: &mut WinState) {
     let (w, h) = client_size(hwnd);
     let engine = st.engine.clone();
-    rasterize_into(st, &engine, w, h);
+    repaint(hwnd, st, &engine, w, h);
     unsafe {
         let hdc = GetDC(hwnd);
         if !hdc.is_null() {
@@ -348,6 +506,16 @@ unsafe fn blit(hdc: winapi::shared::windef::HDC, w: u32, h: u32, bgra: &[u32]) {
 }
 
 fn invalidate(hwnd: HWND) {
+    FULL_REPAINT.with(|f| f.borrow_mut().insert(hwnd as usize));
+    request_paint(hwnd);
+}
+
+fn invalidate_area(hwnd: HWND, area: (f32, f32, f32, f32)) {
+    AREA_REPAINT.with(|a| a.borrow_mut().entry(hwnd as usize).or_default().push(area));
+    request_paint(hwnd);
+}
+
+fn request_paint(hwnd: HWND) {
     unsafe {
         InvalidateRect(hwnd, std::ptr::null(), 0);
     }
@@ -696,11 +864,21 @@ fn create_child_window(pending: host::PendingChildWindow) {
         last_input: Instant::now(),
         caret_solid: false,
         caret_blink_phase: -1,
+        painted: None,
+        painted_styles: None,
+        painted_pseudo: None,
+        painted_tooltip: None,
     }));
     REGISTRY.with(|r| r.borrow_mut().insert(hwnd as usize, state));
     unsafe {
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, TICK_TIMER_ID, TICK_MS, None);
+    }
+}
+
+fn invalidate_caret(hwnd: HWND, area: Option<(f32, f32, f32, f32)>) {
+    if let Some(a) = area {
+        invalidate_area(hwnd, a);
     }
 }
 
@@ -732,11 +910,13 @@ fn engine_tick(hwnd: HWND, st: &mut WinState) {
         invalidate(hwnd);
     }
     host::pump_video_events(&engine);
-    let (progress, caret) = {
+    let (progress, caret, caret_area) = {
         let e = engine.borrow();
+        let focused = host::focused_input(&e);
         (
             host::has_active_progress(&e),
-            host::focused_input(&e).is_some(),
+            focused.is_some(),
+            focused.and_then(|k| e.screen_rects.get(&k).copied()),
         )
     };
     let repaint = std::mem::take(&mut engine.borrow_mut().repaint_requested);
@@ -752,13 +932,13 @@ fn engine_tick(hwnd: HWND, st: &mut WinState) {
         if solid_now != st.caret_solid {
             st.caret_solid = solid_now;
             engine.borrow_mut().caret_solid = solid_now;
-            invalidate(hwnd);
+            invalidate_caret(hwnd, caret_area);
         }
         if !solid_now {
             let phase = (now / 530.0) as i64 % 2;
             if phase != st.caret_blink_phase {
                 st.caret_blink_phase = phase;
-                invalidate(hwnd);
+                invalidate_caret(hwnd, caret_area);
             }
         }
     }
@@ -776,7 +956,7 @@ fn engine_tick(hwnd: HWND, st: &mut WinState) {
             if let Some(t) = title {
                 let c = st.cursor;
                 engine.borrow_mut().tooltip = Some((t, c.0, c.1));
-                invalidate(hwnd);
+                request_paint(hwnd);
             }
         }
     }
@@ -885,7 +1065,7 @@ unsafe extern "system" fn wndproc(
     if matches!(
         msg,
         WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP
-            | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEMOVE | WM_MOUSEWHEEL
+            | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_LBUTTONDBLCLK
     ) {
         if let Ok(mut st) = state.try_borrow_mut() {
             st.last_input = Instant::now();
@@ -901,14 +1081,14 @@ unsafe extern "system" fn wndproc(
             let fire_state = {
                 let mut st = state.borrow_mut();
                 let (w, h) = client_size(hwnd);
-                rasterize_into(&mut st, &engine, w, h);
+                repaint(hwnd, &mut st, &engine, w, h);
                 blit(hdc, w, h, &st.bgra);
                 if st.pending_statechange > 0 {
                     st.pending_statechange -= 1;
                     if st.pending_statechange == 0 {
                         true
                     } else {
-                        invalidate(hwnd);
+                        request_paint(hwnd);
                         false
                     }
                 } else {
@@ -943,7 +1123,7 @@ unsafe extern "system" fn wndproc(
                 }
             }
             after_script(hwnd, &state);
-            invalidate(hwnd);
+            request_paint(hwnd);
             0
         }
         WM_GETMINMAXINFO => {
@@ -1077,12 +1257,12 @@ unsafe extern "system" fn wndproc(
                 (_, None) => {
                     st.hover_title = None;
                     if engine.borrow_mut().tooltip.take().is_some() {
-                        invalidate(hwnd);
+                        request_paint(hwnd);
                     }
                 }
             }
             if set_hover_chain(&engine, hit) {
-                invalidate(hwnd);
+                request_paint(hwnd);
             }
             drop(st);
             after_script(hwnd, &state);
@@ -1107,7 +1287,7 @@ unsafe extern "system" fn wndproc(
                 });
             }
             if set_hover_chain(&engine, None) {
-                invalidate(hwnd);
+                request_paint(hwnd);
             }
             0
         }
@@ -1829,6 +2009,8 @@ unsafe extern "system" fn wndproc(
         WM_DESTROY => {
             KillTimer(hwnd, TICK_TIMER_ID);
             REGISTRY.with(|r| r.borrow_mut().remove(&(hwnd as usize)));
+            FULL_REPAINT.with(|f| f.borrow_mut().remove(&(hwnd as usize)));
+            AREA_REPAINT.with(|a| a.borrow_mut().remove(&(hwnd as usize)));
             if MAIN_HWND.with(|m| m.get()) == hwnd as usize {
                 PostQuitMessage(0);
             }
@@ -2080,6 +2262,10 @@ pub fn run_window_source(
         last_input: Instant::now(),
         caret_solid: false,
         caret_blink_phase: -1,
+        painted: None,
+        painted_styles: None,
+        painted_pseudo: None,
+        painted_tooltip: None,
     }));
     host::set_scroll_ease_default(1.0);
     REGISTRY.with(|r| r.borrow_mut().insert(hwnd as usize, state.clone()));

@@ -110,7 +110,7 @@ impl TextTransform {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Background {
     None,
     Color(Rgba),
@@ -137,7 +137,7 @@ pub enum BgAxis {
     Percent(f32),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoxShadow {
     pub dx: f32,
     pub dy: f32,
@@ -145,7 +145,7 @@ pub struct BoxShadow {
     pub color: Rgba,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Computed {
     pub display: DisplayKind,
     pub position: Position,
@@ -1273,7 +1273,7 @@ fn parse_box_shadow(value: &str, em: f32) -> Option<BoxShadow> {
 // for decorative absolute boxes (the toggle-slider knob, custom checkbox
 // glyphs), so they render as overlay boxes on the host element - no DOM nodes,
 // no layout or hit-test participation.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PseudoBox {
     pub left: f32,
     pub top: f32,

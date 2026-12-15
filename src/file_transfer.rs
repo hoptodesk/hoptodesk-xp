@@ -84,6 +84,12 @@ fn is_file_hidden(path: &Path) -> bool {
     (attrs & FILE_ATTRIBUTE_HIDDEN) != 0
 }
 
+pub fn host_home_dir() -> String {
+    crate::platform::console_user_profile_dir()
+        .filter(|dir| Path::new(dir).is_dir())
+        .unwrap_or_else(get_home_dir)
+}
+
 pub fn get_home_dir() -> String {
     std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\".to_string())
 }

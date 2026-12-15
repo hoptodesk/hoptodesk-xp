@@ -128,6 +128,22 @@ fn mouse_move_to_now(x: i32, y: i32) {
     }
 }
 
+fn is_activation_char(c: u32) -> bool {
+    matches!(c, 0x0A | 0x0D | 0x20)
+}
+
+fn is_activation_vk(vk: u32) -> bool {
+    matches!(vk, 0x0D | 0x20)
+}
+
+fn is_activation_scancode(sc: u32) -> bool {
+    matches!(sc & 0xFF, 0x1C | 0x39)
+}
+
+fn note_remote_activation() {
+    crate::cm::note_remote_activation();
+}
+
 static LAST_POINTER_MOVE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static INJECTED_POINTER_MOVES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -393,10 +409,16 @@ pub fn mouse_move_to(x: i32, y: i32) {
 }
 
 pub fn mouse_down(button: MouseButton) {
+    if matches!(button, MouseButton::Left | MouseButton::Right) {
+        note_remote_activation();
+    }
     on_input_thread(move || mouse_down_now(button));
 }
 
 pub fn mouse_up(button: MouseButton) {
+    if matches!(button, MouseButton::Left | MouseButton::Right) {
+        note_remote_activation();
+    }
     on_input_thread(move || mouse_up_now(button));
 }
 
@@ -409,38 +431,65 @@ pub fn mouse_hscroll(delta: i32) {
 }
 
 pub fn key_event(scancode: u16, down: bool) {
+    if is_activation_scancode(scancode as u32) {
+        note_remote_activation();
+    }
     on_input_thread(move || key_event_now(scancode, down));
 }
 
 pub fn vk_event(vk: u16, down: bool) {
+    if is_activation_vk(vk as u32) {
+        note_remote_activation();
+    }
     on_input_thread(move || vk_event_now(vk, down));
 }
 
 pub fn unicode_char_down(ch: u16) {
+    if is_activation_char(ch as u32) {
+        note_remote_activation();
+    }
     on_input_thread(move || unicode_char_down_now(ch));
 }
 
 pub fn unicode_char_up(ch: u16) {
+    if is_activation_char(ch as u32) {
+        note_remote_activation();
+    }
     on_input_thread(move || unicode_char_up_now(ch));
 }
 
 pub fn unicode_sequence(text: &str) {
+    if text.chars().any(|c| is_activation_char(c as u32)) {
+        note_remote_activation();
+    }
     let text = text.to_string();
     on_input_thread(move || unicode_sequence_now(&text));
 }
 
 pub fn vk_to_scancode_event(vk: u16, down: bool) {
+    if is_activation_vk(vk as u32) {
+        note_remote_activation();
+    }
     on_input_thread(move || vk_to_scancode_event_now(vk, down));
 }
 
 pub fn legacy_char_event(chr: u32, down: bool, has_modifiers: bool) {
+    if (is_activation_char(chr) || is_activation_vk(chr)) {
+        note_remote_activation();
+    }
     on_input_thread(move || legacy_char_event_now(chr, down, has_modifiers));
 }
 
 pub fn translate_chr_event(code: u32, down: bool) {
+    if (is_activation_vk(code >> 16) || is_activation_scancode(code & 0xFFFF)) {
+        note_remote_activation();
+    }
     on_input_thread(move || translate_chr_event_now(code, down));
 }
 
 pub fn win2win_hotkey_event(code: u32, down: bool) {
+    if (is_activation_vk(code >> 16) || is_activation_char(code & 0xFFFF)) {
+        note_remote_activation();
+    }
     on_input_thread(move || win2win_hotkey_event_now(code, down));
 }

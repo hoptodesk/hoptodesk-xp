@@ -117,6 +117,23 @@ pub fn write_cm_info(session_id: &str, peer_id: &str, peer_name: &str, peer_plat
     crate::config::write_log(&format!("[cm] Wrote peer info to {}", path.display()));
 }
 
+pub fn mark_switched_sides(session_id: &str) {
+    let path = cm_info_path(session_id);
+    let mut info: serde_json::Value = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    info["switched_sides"] = serde_json::Value::Bool(true);
+    let _ = std::fs::write(&path, info.to_string());
+}
+
+fn session_switched_sides(session_id: &str) -> bool {
+    std::fs::read_to_string(cm_info_path(session_id))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .map_or(false, |v| v["switched_sides"] == serde_json::Value::Bool(true))
+}
+
 pub fn check_cm_response(session_id: &str) -> Option<bool> {
     if cm_accepted_path(session_id).exists() {
         Some(true)
@@ -190,6 +207,30 @@ fn accept_invite(session_id: &str, from_id: &str, password: &str) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+}
+
+const REMOTE_ACTIVATION_GUARD_MS: u128 = 1500;
+
+fn remote_activation_path() -> PathBuf {
+    cm_temp_dir().join("hoptodesk_remote_activation")
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+pub fn note_remote_activation() {
+    let _ = std::fs::write(remote_activation_path(), now_ms().to_string());
+}
+
+fn remote_activation_recent() -> bool {
+    let at = match std::fs::read_to_string(remote_activation_path()) {
+        Ok(text) => text.trim().parse::<u128>().unwrap_or(0),
+        Err(_) => return false,
+    };
+    now_ms().abs_diff(at) < REMOTE_ACTIVATION_GUARD_MS
 }
 
 pub fn cm_perm_path(session_id: &str) -> PathBuf {
@@ -540,8 +581,12 @@ unsafe extern "system" fn cm_timer_callback(
         CM_ACCEPTED_TICK += 1;
         if CM_ACCEPTED_TICK >= 25 {
             CM_MINIMIZED = true;
-            crate::config::write_log("[cm] Auto-minimizing after 5 seconds");
-            ShowWindow(hwnd as *mut std::ffi::c_void, 6);
+            if session_switched_sides(&session_id) {
+                crate::config::write_log("[cm] Switched sides: the window stays open");
+            } else {
+                crate::config::write_log("[cm] Auto-minimizing after 5 seconds");
+                ShowWindow(hwnd as *mut std::ffi::c_void, 6);
+            }
         }
     }
 
@@ -593,6 +638,21 @@ unsafe extern "system" fn cm_timer_callback(
         }
     }
 
+    if let Ok(Some(mut el)) = root.find_first("#perm-request") {
+        let names = el.get_text();
+        if !names.is_empty() {
+            let _ = el.set_text("");
+            let refused = remote_activation_recent();
+            for name in names.split(';').filter(|n| !n.is_empty()) {
+                if refused {
+                    crate::config::write_log(&format!("[cm] Permission toggle refused, remote input just before: {}", name));
+                } else if matches!(name, "keyboard" | "clipboard" | "audio") {
+                    let _ = root.eval_script(&format!("applyPerm(\"{}\");", name));
+                }
+            }
+        }
+    }
+
     if let Ok(Some(mut el)) = root.find_first("#perm-flag") {
         let txt = el.get_text();
         if !txt.is_empty() {
@@ -608,6 +668,11 @@ unsafe extern "system" fn cm_timer_callback(
         let txt = el.get_text();
         if !txt.is_empty() {
             let _ = el.set_text("");
+            if remote_activation_recent() {
+                crate::config::write_log("[cm] Chat send refused, remote input just before");
+                return;
+            }
+            let _ = root.eval_script("$(#chat-input).value = \"\";");
 
             let path = cm_chat_send_path(&session_id);
             let _ = std::fs::write(&path, &txt);

@@ -323,6 +323,7 @@ view.windowMinSize = (300, 450);
     <div id="disconnect-flag" style="visibility:hidden;height:0;overflow:hidden;"></div>
     <div id="chat-send-flag" style="visibility:hidden;height:0;overflow:hidden;"></div>
     <div id="perm-flag" style="visibility:hidden;height:0;overflow:hidden;"></div>
+    <div id="perm-request" style="visibility:hidden;height:0;overflow:hidden;"></div>
     <div id="invite-mode" style="visibility:hidden;height:0;overflow:hidden;">__INVITE__</div>
     <div id="invite-text" style="visibility:hidden;height:0;overflow:hidden;">__INVITE_TEXT__</div>
 
@@ -390,7 +391,6 @@ view.windowMinSize = (300, 450);
             var text = (input.value || "").trim();
             if (text.length > 0) {
                 $(#chat-send-flag).text = text;
-                input.value = "";
             }
         }
 
@@ -419,6 +419,13 @@ view.windowMinSize = (300, 450);
         }
 
         function togglePerm(el, name) {
+            $(#perm-request).text = $(#perm-request).text + name + ";";
+        }
+
+        function applyPerm(name) {
+            var el = $(#perm-keyboard);
+            if (name == "clipboard") el = $(#perm-clipboard);
+            else if (name == "audio") el = $(#perm-audio);
             var isDisabled = el.attributes.hasClass("disabled");
             if (isDisabled) {
                 el.attributes.removeClass("disabled");

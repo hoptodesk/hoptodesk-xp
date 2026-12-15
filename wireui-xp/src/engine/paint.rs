@@ -1024,6 +1024,44 @@ fn paint_bg_image(
     scene.pop_layer();
 }
 
+pub fn tooltip_layout(
+    ts: &mut super::layout::TextSystem,
+    text: &str,
+    viewport_width: f32,
+) -> parley::Layout<super::layout::ColorBrush> {
+    // Prefer the embedded UI font: on Win7/8 the OS font scan is off, so a bare
+    // "system-ui" resolves to nothing and the tooltip shapes to zero width --
+    // leaving only its tiny dark background box (the "black dot" near the cursor).
+    let fam = ["opensans-semb".to_string(), "system-ui".to_string()];
+    let max_text_width = (viewport_width - 28.0).max(40.0);
+    let mut layout = ts.build_text_layout(
+        text,
+        12.0,
+        400,
+        &fam,
+        [0.96, 0.97, 0.98, 1.0],
+        Some(max_text_width),
+        parley::layout::Alignment::Start,
+        1.0,
+        None,
+        0.0,
+        false,
+    );
+    if reads_right_to_left(text) {
+        layout.align(None, parley::layout::Alignment::End);
+    }
+    layout
+}
+
+fn reads_right_to_left(text: &str) -> bool {
+    text.chars().find(|c| c.is_alphabetic()).map_or(false, |c| {
+        matches!(
+            c as u32,
+            0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF | 0x10800..=0x10FFF | 0x1E800..=0x1EFFF
+        )
+    })
+}
+
 pub fn paint_tooltip(
     scene: &mut Scene,
     ts: &mut super::layout::TextSystem,
@@ -1032,25 +1070,9 @@ pub fn paint_tooltip(
     y: f32,
     viewport: (f32, f32),
     scale: f32,
-) {
+) -> (f32, f32, f32, f32) {
     let s = scale as f64;
-    // Prefer the embedded UI font: on Win7/8 the OS font scan is off, so a bare
-    // "system-ui" resolves to nothing and the tooltip shapes to zero width --
-    // leaving only its tiny dark background box (the "black dot" near the cursor).
-    let fam = ["opensans-semb".to_string(), "system-ui".to_string()];
-    let layout = ts.build_layout(
-        text,
-        12.0,
-        400,
-        &fam,
-        [0.96, 0.97, 0.98, 1.0],
-        None,
-        parley::layout::Alignment::Start,
-        1.0,
-        None,
-        0.0,
-        true,
-    );
+    let layout = tooltip_layout(ts, text, viewport.0);
     let tw = layout.width() as f64 * s;
     let th = layout.height() as f64 * s;
     let pad = 6.0 * s;
@@ -1077,6 +1099,7 @@ pub fn paint_tooltip(
     );
     let run = super::layout::TextRun { layout };
     draw_text(scene, &run, (bx + pad, by + pad), s, false, None, None);
+    ((bx / s) as f32, (by / s) as f32, (box_w / s) as f32, (box_h / s) as f32)
 }
 
 fn paint_shell_icon(scene: &mut Scene, device_rect: Rect, is_folder: bool, s: f64) {
